@@ -397,4 +397,53 @@ describe('BrowserSubagent & Coordinator', () => {
     expect(res.outcome).toContain('без лимита');
     expect(browser.clearAiOverlay).toHaveBeenCalled();
   });
+
+  it('catches single browser tool exceptions and lets subagent recover without crashing', async () => {
+    const browser = createMockBrowser(createMockInspection());
+    (browser.typeText as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('Script failed to execute, this normally means an error was thrown.')
+    );
+
+    const seenToolResults: string[] = [];
+    let turn = 0;
+    const client = {
+      chatCompletion: vi.fn(async (opts: ChatCompletionOptions) => {
+        turn++;
+        const lastMsg = opts.messages[opts.messages.length - 1];
+        if (lastMsg?.role === 'tool' && typeof lastMsg.content === 'string') {
+          seenToolResults.push(lastMsg.content);
+        }
+        if (turn === 1) {
+          return {
+            content: '',
+            toolCalls: [
+              { id: 't_1', type: 'function' as const, function: { name: 'type', arguments: JSON.stringify({ elementIndex: 0, text: '0.2' }) } },
+            ],
+          };
+        }
+        return {
+          content: 'Повторный шаг после ошибки инструмента выполнен.',
+          toolCalls: [],
+        };
+      }),
+    } as unknown as PlusVibeClient;
+
+    const res = await runBrowserSubagent({
+      goal: 'Ввести 0.2 и восстановиться при ошибке',
+      client,
+      browser,
+      apiKey: 'sk-pv-test',
+      getSettings: () => DEFAULT_SETTINGS,
+      waitIfPaused: async () => {},
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      onEvent: () => {},
+      onPolicyBlocked: () => {},
+      onScreenshot: () => {},
+      onActiveSite: () => {},
+    });
+
+    expect(seenToolResults.some((c) => c.includes('"ok":false') && c.includes('Script failed to execute'))).toBe(true);
+    expect(res.outcome).toContain('Повторный шаг');
+  });
 });

@@ -451,6 +451,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
     '3. Для визуальных вопросов, графиков, схем или формул делай screenshot — изображение попадёт прямо к тебе на анализ.',
     '4. В режиме Проверка никогда не нажимай кнопки финальной отправки ("Отправить", "Сдать", "Завершить тест"). Остановись перед финальной отправкой и верни отчёт координатору.',
     '5. Когда задача выполнена (или заблокирована/требует человека), верни чёткий, честный и лаконичный отчёт без выдумок: что именно было открыто, какие действия сделаны и каков итоговый статус.',
+    '6. Для математических тестов (01math / MathQuill) передавай в type именно поля ввода ответа (textbox / math-input / input) — дроби вводи через "/" (например 1/5), десятичные через "." или ","; НЕ вызывай type на кнопках (<button>). При необходимости нажимай кнопки виртуальной клавиатуры через click.',
   ].join('\n');
 
   let startApiHint = latestInspection ? detectApiErrorHint(latestInspection) : undefined;
@@ -551,7 +552,11 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
 
       let targetEl = undefined;
       if (call.tool === 'click' || call.tool === 'type') {
-        targetEl = await input.browser.getElementMeta(call.elementIndex, call.selector);
+        try {
+          targetEl = await input.browser.getElementMeta(call.elementIndex, call.selector);
+        } catch {
+          targetEl = undefined;
+        }
       }
 
       const currentSettings = input.getSettings();
@@ -584,7 +589,16 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
         continue;
       }
 
-      const toolOutcome = await executeSingleBrowserTool(input.browser, call);
+      let toolOutcome: Awaited<ReturnType<typeof executeSingleBrowserTool>>;
+      try {
+        toolOutcome = await executeSingleBrowserTool(input.browser, call);
+      } catch (toolErr) {
+        const errMsg = toolErr instanceof Error ? toolErr.message : String(toolErr);
+        toolOutcome = {
+          summary: `Ошибка инструмента ${call.tool}: ${errMsg.slice(0, 140)}`,
+          payload: { ok: false, error: errMsg },
+        };
+      }
       if (toolOutcome.inspection) {
         latestInspection = toolOutcome.inspection;
         if (latestInspection.domain) {

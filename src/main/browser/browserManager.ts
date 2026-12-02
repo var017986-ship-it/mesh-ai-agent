@@ -66,36 +66,89 @@ const INSPECT_PAGE_SCRIPT = `(() => {
   document.querySelectorAll('[data-mesh-agent-idx]').forEach((n) => n.removeAttribute('data-mesh-agent-idx'));
 
   const nodes = Array.from(
-    document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]')
+    document.querySelectorAll(
+      'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"], .mq-editable-field, math-field, [class*="mq-editable" i], [class*="math-input" i], [class*="math-field" i], [class*="answer-input" i]'
+    )
   );
 
   const elements = [];
+  const seen = new Set();
   let idx = 0;
 
   for (const el of nodes) {
     if (elements.length >= MAX_ELEMENTS) break;
-    const rect = el.getBoundingClientRect();
-    const style = window.getComputedStyle(el);
+    let target = el;
+    let isMathInput = target.matches(
+      '.mq-editable-field, math-field, [class*="mq-editable" i], [class*="math-input" i], [class*="math-field" i], [class*="answer-input" i]'
+    );
+    let rect = target.getBoundingClientRect();
+    let style = window.getComputedStyle(target);
+    const rawTag = target.tagName.toLowerCase();
+    const rawType = (target.getAttribute('type') || '').toLowerCase();
+    const rawDisabled = Boolean(target.disabled || target.getAttribute('aria-disabled') === 'true');
+
     if (rect.width < 4 || rect.height < 4 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-      continue;
+      if ((rawTag === 'input' || rawTag === 'textarea') && rawType !== 'hidden' && !rawDisabled) {
+        const host =
+          target.closest(
+            '.mq-editable-field, math-field, [class*="mq-editable" i], [class*="math-input" i], [class*="math-field" i], [class*="answer-input" i], [class*="input" i], [class*="field" i]'
+          ) || target.parentElement?.parentElement;
+        if (host && host !== document.body && host !== document.documentElement) {
+          const hRect = host.getBoundingClientRect();
+          const hStyle = window.getComputedStyle(host);
+          if (
+            hRect.width >= 16 &&
+            hRect.height >= 16 &&
+            hRect.width <= 700 &&
+            hRect.height <= 240 &&
+            hStyle.display !== 'none' &&
+            hStyle.visibility !== 'hidden' &&
+            hStyle.opacity !== '0'
+          ) {
+            target = host;
+            rect = hRect;
+            style = hStyle;
+            isMathInput = true;
+          } else {
+            continue;
+          }
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
     }
 
-    const tag = el.tagName.toLowerCase();
-    const type = (el.getAttribute('type') || '').toLowerCase();
-    const role = (el.getAttribute('role') || '').toLowerCase();
-    const text = (el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
-    const ariaLabel = (el.getAttribute('aria-label') || '').trim().slice(0, 120);
-    const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 120);
-    const name = (el.getAttribute('name') || '').trim().slice(0, 80);
-    const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '';
-    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    if (seen.has(target)) continue;
+    seen.add(target);
+
+    const tag = target.tagName.toLowerCase();
+    let type = (target.getAttribute('type') || '').toLowerCase();
+    let role = (target.getAttribute('role') || '').toLowerCase();
+    if (isMathInput) {
+      role = role || 'textbox';
+      type = type || 'math-input';
+    }
+    const text = String(target.innerText || target.textContent || target.value || '')
+      .replace(/\\s+/g, ' ')
+      .trim()
+      .slice(0, 120);
+    const ariaLabel = String(target.getAttribute('aria-label') || '').trim().slice(0, 120);
+    let placeholder = String(target.getAttribute('placeholder') || '').trim().slice(0, 120);
+    if (isMathInput && !placeholder && !ariaLabel) {
+      placeholder = 'Поле математического ответа';
+    }
+    const name = String(target.getAttribute('name') || '').trim().slice(0, 80);
+    const href = tag === 'a' ? String(target.getAttribute('href') || '').slice(0, 200) : '';
+    const disabled = Boolean(target.disabled || target.getAttribute('aria-disabled') === 'true');
     const isPasswordLike = type === 'password' || /password|пароль|otp|sms|code/i.test(name + ' ' + placeholder + ' ' + ariaLabel);
     const combinedLabel = (text + ' ' + ariaLabel + ' ' + name).toLowerCase();
     const isSubmitLike =
       type === 'submit' ||
       /(сдать|отправить|завершить|ответить|подтвердить|проверить ответы|submit|finish)/i.test(combinedLabel);
 
-    el.setAttribute('data-mesh-agent-idx', String(idx));
+    target.setAttribute('data-mesh-agent-idx', String(idx));
 
     elements.push({
       index: idx,
@@ -721,11 +774,46 @@ export class BrowserManager {
 
   async inspectPage(): Promise<PageInspection> {
     const tab = this.getActiveTab();
+    const wc = tab.view.webContents;
     const waitStart = Date.now();
-    while (tab.view.webContents.isLoading() && Date.now() - waitStart < 2000) {
+    while (!wc.isDestroyed() && wc.isLoading() && Date.now() - waitStart < 2000) {
       await new Promise((r) => setTimeout(r, 120));
     }
-    const raw = (await tab.view.webContents.executeJavaScript(INSPECT_PAGE_SCRIPT, true)) as PageInspection;
+
+    let raw: PageInspection | null = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (wc.isDestroyed()) break;
+      try {
+        raw = (await wc.executeJavaScript(INSPECT_PAGE_SCRIPT, true)) as PageInspection;
+        break;
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 600));
+        }
+      }
+    }
+
+    if (!raw) {
+      const url = wc.isDestroyed() ? tab.url : wc.getURL() || tab.url;
+      let domain = '';
+      try {
+        domain = new URL(url).hostname;
+      } catch {
+        domain = '';
+      }
+      return {
+        url,
+        domain,
+        title: wc.isDestroyed() ? tab.title : wc.getTitle() || tab.title,
+        visibleText: '',
+        elements: [],
+        hasCaptcha: false,
+        hasAuthWall: false,
+        hasSmsOr2FA: false,
+        isAssessmentPage: false,
+      };
+    }
+
     return {
       ...raw,
       visibleText: redactSecrets(raw.visibleText || ''),
@@ -756,64 +844,80 @@ export class BrowserManager {
     }
 
     const script = `(async (sel) => {
-      const el = document.querySelector(sel);
-      if (!el) return { ok: false, detail: 'Элемент не найден на странице' };
-      el.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const rect = el.getBoundingClientRect();
-      const cx = Math.max(8, Math.min(window.innerWidth - 8, rect.left + rect.width / 2));
-      const cy = Math.max(8, Math.min(window.innerHeight - 8, rect.top + rect.height / 2));
-      const label = (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 42);
+      try {
+        const el = document.querySelector(sel);
+        if (!el) return { ok: false, detail: 'Элемент не найден на странице' };
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+        const rect = el.getBoundingClientRect();
+        const cx = Math.max(8, Math.min(window.innerWidth - 8, rect.left + rect.width / 2));
+        const cy = Math.max(8, Math.min(window.innerHeight - 8, rect.top + rect.height / 2));
+        const label = String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.tagName || '').trim().slice(0, 42);
 
-      // Visual AI cursor & highlight ring
-      let cursor = document.getElementById('__mesh_ai_cursor__');
-      if (!cursor) {
-        cursor = document.createElement('div');
-        cursor.id = '__mesh_ai_cursor__';
-        cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);transform:translate(20px,20px);';
-        cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
-        document.documentElement.appendChild(cursor);
+        // Visual AI cursor & highlight ring
+        let cursor = document.getElementById('__mesh_ai_cursor__');
+        if (!cursor) {
+          cursor = document.createElement('div');
+          cursor.id = '__mesh_ai_cursor__';
+          cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);transform:translate(20px,20px);';
+          cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
+          document.documentElement.appendChild(cursor);
+        }
+        const badge = cursor.querySelector('#__mesh_ai_badge__');
+        if (badge) badge.textContent = label ? 'ИИ: ' + label : 'ИИ кликает';
+        cursor.style.opacity = '1';
+        cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
+
+        let ring = document.getElementById('__mesh_ai_ring__');
+        if (!ring) {
+          ring = document.createElement('div');
+          ring.id = '__mesh_ai_ring__';
+          ring.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #60a5fa;border-radius:8px;box-shadow:0 0 0 4px rgba(59,130,246,0.28);transition:all 180ms ease;';
+          document.documentElement.appendChild(ring);
+        }
+        ring.style.opacity = '1';
+        ring.style.left = Math.max(0, rect.left - 3) + 'px';
+        ring.style.top = Math.max(0, rect.top - 3) + 'px';
+        ring.style.width = Math.max(12, rect.width + 6) + 'px';
+        ring.style.height = Math.max(12, rect.height + 6) + 'px';
+
+        await new Promise((r) => setTimeout(r, 240));
+
+        // Click ripple animation
+        const ripple = document.createElement('div');
+        ripple.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #93c5fd;border-radius:999px;width:16px;height:16px;left:' + (cx - 8) + 'px;top:' + (cy - 8) + 'px;transition:transform 350ms ease,opacity 350ms ease;';
+        document.documentElement.appendChild(ripple);
+        requestAnimationFrame(() => {
+          ripple.style.transform = 'scale(2.8)';
+          ripple.style.opacity = '0';
+        });
+        setTimeout(() => ripple.remove(), 400);
+        setTimeout(() => {
+          const r = document.getElementById('__mesh_ai_ring__');
+          if (r) r.style.opacity = '0';
+        }, 1400);
+
+        el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        if (typeof el.click === 'function') {
+          el.click();
+        } else {
+          el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+        }
+        const detailLabel = String(el.innerText || el.textContent || el.getAttribute('aria-label') || el.tagName || '').trim().slice(0, 80);
+        return { ok: true, detail: 'Нажат элемент: ' + detailLabel };
+      } catch (err) {
+        return { ok: false, detail: 'Ошибка клика: ' + (err && err.message ? err.message : String(err)) };
       }
-      const badge = cursor.querySelector('#__mesh_ai_badge__');
-      if (badge) badge.textContent = label ? 'ИИ: ' + label : 'ИИ кликает';
-      cursor.style.opacity = '1';
-      cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
-
-      let ring = document.getElementById('__mesh_ai_ring__');
-      if (!ring) {
-        ring = document.createElement('div');
-        ring.id = '__mesh_ai_ring__';
-        ring.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #60a5fa;border-radius:8px;box-shadow:0 0 0 4px rgba(59,130,246,0.28);transition:all 180ms ease;';
-        document.documentElement.appendChild(ring);
-      }
-      ring.style.opacity = '1';
-      ring.style.left = Math.max(0, rect.left - 3) + 'px';
-      ring.style.top = Math.max(0, rect.top - 3) + 'px';
-      ring.style.width = Math.max(12, rect.width + 6) + 'px';
-      ring.style.height = Math.max(12, rect.height + 6) + 'px';
-
-      await new Promise((r) => setTimeout(r, 240));
-
-      // Click ripple animation
-      const ripple = document.createElement('div');
-      ripple.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #93c5fd;border-radius:999px;width:16px;height:16px;left:' + (cx - 8) + 'px;top:' + (cy - 8) + 'px;transition:transform 350ms ease,opacity 350ms ease;';
-      document.documentElement.appendChild(ripple);
-      requestAnimationFrame(() => {
-        ripple.style.transform = 'scale(2.8)';
-        ripple.style.opacity = '0';
-      });
-      setTimeout(() => ripple.remove(), 400);
-      setTimeout(() => {
-        const r = document.getElementById('__mesh_ai_ring__');
-        if (r) r.style.opacity = '0';
-      }, 1400);
-
-      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-      el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
-      el.click();
-      return { ok: true, detail: 'Нажат элемент: ' + (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };
     })(${JSON.stringify(targetSelector)})`;
 
-    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+    try {
+      return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: `Не удалось выполнить клик: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
   async clearAiOverlay(): Promise<void> {
@@ -843,45 +947,147 @@ export class BrowserManager {
     }
 
     const script = `((sel, val, clear) => {
-      const el = document.querySelector(sel);
-      if (!el) return { ok: false, detail: 'Поле ввода не найдено на странице' };
-      if ((el.getAttribute('type') || '').toLowerCase() === 'password') {
-        return { ok: false, detail: 'Ввод в поле пароля запрещён политикой безопасности' };
+      try {
+        const el = document.querySelector(sel);
+        if (!el) return { ok: false, mode: 'error', detail: 'Поле ввода не найдено на странице' };
+        if ((el.getAttribute('type') || '').toLowerCase() === 'password') {
+          return { ok: false, mode: 'error', detail: 'Ввод в поле пароля запрещён политикой безопасности' };
+        }
+
+        const rect = el.getBoundingClientRect();
+        const tag = el.tagName.toLowerCase();
+        const isMathOrCustom =
+          Boolean(el.isContentEditable) ||
+          el.getAttribute('role') === 'textbox' ||
+          el.matches('.mq-editable-field, math-field, [class*="mq-editable" i], [class*="math-input" i], [class*="math-field" i], [class*="answer-input" i]') ||
+          Boolean(el.closest('.mq-editable-field, math-field, [class*="mq-editable" i]')) ||
+          Boolean(el.querySelector('textarea, input:not([type="hidden"]), .mq-editable-field, math-field'));
+        const isNativeInput =
+          (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) &&
+          !el.closest('.mq-editable-field, math-field, [class*="mq-editable" i]') &&
+          rect.width >= 4 &&
+          rect.height >= 4;
+
+        if (!isNativeInput && !isMathOrCustom) {
+          return {
+            ok: false,
+            mode: 'error',
+            detail:
+              'Элемент <' +
+              tag +
+              '> — это кнопка/ссылка или не является полем ввода. Выберите поле ответа (textbox/math-input/input) или нажимайте кнопки виртуальной клавиатуры через click.',
+          };
+        }
+
+        el.scrollIntoView({ behavior: 'instant', block: 'center' });
+        const freshRect = el.getBoundingClientRect();
+        const cx = Math.max(8, Math.min(window.innerWidth - 8, freshRect.left + freshRect.width / 2));
+        const cy = Math.max(8, Math.min(window.innerHeight - 8, freshRect.top + freshRect.height / 2));
+
+        let cursor = document.getElementById('__mesh_ai_cursor__');
+        if (!cursor) {
+          cursor = document.createElement('div');
+          cursor.id = '__mesh_ai_cursor__';
+          cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);';
+          cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
+          document.documentElement.appendChild(cursor);
+        }
+        const badge = cursor.querySelector('#__mesh_ai_badge__');
+        if (badge) badge.textContent = 'ИИ печатает...';
+        cursor.style.opacity = '1';
+        cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
+
+        if (isNativeInput) {
+          if (typeof el.focus === 'function') el.focus();
+          const nextVal = clear ? val : ((el.value || '') + val);
+          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+          if (setter) setter.call(el, nextVal);
+          else el.value = nextVal;
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+          return { ok: true, mode: 'native', detail: 'Текст введён в поле (' + val.length + ' симв.)' };
+        }
+
+        const innerInput = el.querySelector('textarea, input:not([type="hidden"])');
+        if (typeof el.click === 'function') el.click();
+        if (innerInput && typeof innerInput.focus === 'function') innerInput.focus();
+        else if (typeof el.focus === 'function') el.focus();
+
+        return { ok: true, mode: 'keyboard', cx: Math.round(cx), cy: Math.round(cy), detail: '' };
+      } catch (err) {
+        return {
+          ok: false,
+          mode: 'error',
+          detail: 'Ошибка ввода текста: ' + (err && err.message ? err.message : String(err)),
+        };
       }
-      el.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const rect = el.getBoundingClientRect();
-      const cx = Math.max(8, Math.min(window.innerWidth - 8, rect.left + rect.width / 2));
-      const cy = Math.max(8, Math.min(window.innerHeight - 8, rect.top + rect.height / 2));
-      let cursor = document.getElementById('__mesh_ai_cursor__');
-      if (!cursor) {
-        cursor = document.createElement('div');
-        cursor.id = '__mesh_ai_cursor__';
-        cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);';
-        cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
-        document.documentElement.appendChild(cursor);
-      }
-      const badge = cursor.querySelector('#__mesh_ai_badge__');
-      if (badge) badge.textContent = 'ИИ печатает...';
-      cursor.style.opacity = '1';
-      cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
-      el.focus();
-      if (el.isContentEditable) {
-        if (clear) el.innerText = '';
-        el.innerText = clear ? val : (el.innerText + val);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      } else {
-        const nextVal = clear ? val : ((el.value || '') + val);
-        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(el, nextVal);
-        else el.value = nextVal;
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      return { ok: true, detail: 'Текст введён в поле (' + val.length + ' симв.)' };
     })(${JSON.stringify(targetSelector)}, ${JSON.stringify(text)}, ${JSON.stringify(clearFirst)})`;
 
-    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+    let prep: { ok: boolean; mode?: 'native' | 'keyboard' | 'error'; cx?: number; cy?: number; detail: string };
+    try {
+      prep = (await tab.view.webContents.executeJavaScript(script, true)) as {
+        ok: boolean;
+        mode?: 'native' | 'keyboard' | 'error';
+        cx?: number;
+        cy?: number;
+        detail: string;
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: `Не удалось выполнить ввод: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+
+    if (!prep.ok || prep.mode !== 'keyboard') {
+      return { ok: Boolean(prep.ok), detail: prep.detail || 'Не удалось подготовить поле ввода.' };
+    }
+
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) {
+      return { ok: false, detail: 'Вкладка браузера была закрыта.' };
+    }
+
+    try {
+      wc.focus();
+      const x = Math.max(4, Math.round(prep.cx ?? 40));
+      const y = Math.max(4, Math.round(prep.cy ?? 40));
+      wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+      wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 100));
+
+      if (clearFirst) {
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'A', modifiers: ['control'] });
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'A', modifiers: ['control'] });
+        await new Promise((r) => setTimeout(r, 30));
+        wc.sendInputEvent({ type: 'keyDown', keyCode: 'Backspace' });
+        wc.sendInputEvent({ type: 'keyUp', keyCode: 'Backspace' });
+        await new Promise((r) => setTimeout(r, 40));
+      }
+
+      for (const ch of text) {
+        if (wc.isDestroyed()) break;
+        if (ch === '\n') {
+          wc.sendInputEvent({ type: 'keyDown', keyCode: 'Return' });
+          wc.sendInputEvent({ type: 'keyUp', keyCode: 'Return' });
+        } else if (/^[\x20-\x7e]$/.test(ch)) {
+          wc.sendInputEvent({ type: 'keyDown', keyCode: ch });
+          wc.sendInputEvent({ type: 'char', keyCode: ch });
+          wc.sendInputEvent({ type: 'keyUp', keyCode: ch });
+        } else {
+          await wc.insertText(ch);
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+
+      return { ok: true, detail: `Текст введён с клавиатуры (${text.length} симв.)` };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: `Ошибка клавиатурного ввода: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
   async scrollPage(direction: 'down' | 'up' | 'top' | 'bottom', amount = 600): Promise<{ ok: boolean; detail: string }> {
@@ -893,7 +1099,14 @@ export class BrowserManager {
       else window.scrollBy({ top: amt, behavior: 'instant' });
       return { ok: true, detail: 'Прокрутка выполнена: ' + dir + ' (y=' + Math.round(window.scrollY) + ')' };
     })(${JSON.stringify(direction)}, ${JSON.stringify(amount)})`;
-    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+    try {
+      return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: `Не удалось прокрутить страницу: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
   }
 
   async captureScreenshot(): Promise<{ dataUrl: string; url: string; unavailableReason?: string }> {
