@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  applyMeshAuthHeaders,
   attachHomeworksToSchedule,
   extractLaunchUrlFromResponse,
   extractUrlFromAdditionalMaterials,
+  isBlockedRawApiUrl,
   isCdzMaterial,
   parseGradesPayload,
   parseHomeworksPayload,
@@ -169,5 +171,67 @@ describe('MeshApiClient parsers & omnibox', () => {
     expect(resolveOmniboxInput('https://uchebnik.mos.ru/launcher/authenticate?code=%5BREDACTED%5D').ok).toBe(false);
     expect(extractLaunchUrlFromResponse(200, null, 'https://uchebnik.mos.ru/cms/materials/12345')).toBe('');
     expect(extractLaunchUrlFromResponse(200, null, 'https://uchebnik.mos.ru/cms/material/999')).toBe('');
+
+    const launchUrl = 'https://uchebnik.mos.ru/cms/materials/00000000-0000-4000-8000-000000000001/launch';
+    expect(isBlockedRawApiUrl(launchUrl)).toBe(false);
+    expect(isBlockedRawApiUrl(`${launchUrl}?from=diary`)).toBe(false);
+    expect(isBlockedRawApiUrl('https://uchebnik.mos.ru/cms/materials/12345')).toBe(true);
+    expect(extractLaunchUrlFromResponse(200, null, launchUrl)).toBe(launchUrl);
+  });
+
+  it('injects MESH auth headers only for allowed endpoints and respects existing headers', () => {
+    const auth = {
+      token: 'tok-test-123',
+      roleId: '1',
+      profileId: 'prof-1',
+      profileType: 'student',
+    };
+
+    const launchHeaders = applyMeshAuthHeaders(
+      'https://uchebnik.mos.ru/cms/materials/00000000-0000-4000-8000-000000000001/launch',
+      'GET',
+      { Accept: 'text/html' },
+      auth
+    );
+    expect(launchHeaders.Authorization).toBe('Bearer tok-test-123');
+    expect(launchHeaders['Auth-Token']).toBe('tok-test-123');
+    expect(launchHeaders['X-Mes-RoleId']).toBe('1');
+    expect(launchHeaders['Profile-Id']).toBe('prof-1');
+    expect(launchHeaders['Profile-Type']).toBe('student');
+
+    const additionalMatHeaders = applyMeshAuthHeaders(
+      'https://school.mos.ru/api/family/materials/v1/additional_materials',
+      'POST',
+      {},
+      auth
+    );
+    expect(additionalMatHeaders.Authorization).toBe('Bearer tok-test-123');
+    expect(additionalMatHeaders['Auth-Token']).toBe('tok-test-123');
+    expect(additionalMatHeaders['X-Mes-RoleId']).toBe('1');
+    expect(additionalMatHeaders['Profile-Id']).toBeUndefined();
+    expect(additionalMatHeaders['Profile-Type']).toBeUndefined();
+
+    const baseHeaders = { 'X-Custom': '1' };
+    expect(
+      applyMeshAuthHeaders('https://uchebnik.mos.ru/cms/materials/1/launch', 'OPTIONS', baseHeaders, auth)
+    ).toBe(baseHeaders);
+    expect(applyMeshAuthHeaders('https://login.mos.ru/api/foo', 'GET', baseHeaders, auth)).toBe(baseHeaders);
+    expect(applyMeshAuthHeaders('https://example.com/api/bar', 'GET', baseHeaders, auth)).toBe(baseHeaders);
+    expect(
+      applyMeshAuthHeaders('https://school.mos.ru/api/v1/test', 'GET', baseHeaders, {
+        ...auth,
+        token: '',
+      })
+    ).toBe(baseHeaders);
+
+    const preserved = applyMeshAuthHeaders(
+      'https://uchebnik.mos.ru/api/v1/test',
+      'GET',
+      { authorization: 'Bearer custom-token' },
+      auth
+    );
+    expect(preserved.authorization).toBe('Bearer custom-token');
+    expect(preserved.Authorization).toBeUndefined();
+    expect(preserved['Auth-Token']).toBe('tok-test-123');
   });
 });

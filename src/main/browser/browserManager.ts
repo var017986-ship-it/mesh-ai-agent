@@ -13,7 +13,14 @@ import {
   normalizeMeshPageData,
   type RawMeshPageData,
 } from '../mesh/meshAdapter';
-import { fetchFullMeshSnapshot, resolveMaterialLaunchUrl } from '../mesh/meshApiClient';
+import {
+  applyMeshAuthHeaders,
+  fetchFullMeshSnapshot,
+  isBlockedRawApiUrl,
+  MOS_USER_AGENT,
+  readMeshSessionAuth,
+  resolveMaterialLaunchUrl,
+} from '../mesh/meshApiClient';
 import type { MeshSnapshot } from '../../shared/types';
 
 export const MESH_PARTITION = 'persist:mesh-user-profile';
@@ -134,6 +141,17 @@ export class BrowserManager {
   private onFindResult?: (res: { activeMatchOrdinal: number; matches: number }) => void;
   private onShortcut?: (action: 'focus-url' | 'toggle-find') => void;
   private meshSyncDebounce: NodeJS.Timeout | null = null;
+  private cookieSyncDebounce: NodeJS.Timeout | null = null;
+  private sessionConfigured = false;
+  private syncingMeshCookies = false;
+  private cachedMeshAuth = {
+    token: '',
+    roleCookie: '2:1',
+    roleId: '1',
+    profileId: '',
+    profileType: 'student',
+    studentId: '',
+  };
 
   setListeners(
     onTabsChanged: (tabs: BrowserTabInfo[]) => void,
@@ -147,8 +165,113 @@ export class BrowserManager {
     this.onShortcut = onShortcut;
   }
 
+  seedMeshProfileMeta(meta?: {
+    profileId?: string | null;
+    profileRole?: string | null;
+    studentId?: string | null;
+  }): void {
+    const pid = (meta?.profileId ?? '').trim();
+    const role = (meta?.profileRole ?? '').trim();
+    const sid = (meta?.studentId ?? '').trim();
+    if (pid) this.cachedMeshAuth.profileId = pid;
+    if (role) this.cachedMeshAuth.profileType = role;
+    if (sid) this.cachedMeshAuth.studentId = sid;
+    if (this.sessionConfigured) {
+      void this.syncMeshAuthToSession(meta);
+    }
+  }
+
+  private async setCookieIfChanged(
+    ses: Electron.Session,
+    url: string,
+    name: string,
+    value: string
+  ): Promise<void> {
+    if (!value) return;
+    try {
+      const host = new URL(url).hostname.toLowerCase();
+      const existing = await ses.cookies.get({ url, name });
+      const hasHostMatch = existing.some(
+        (c) => (c.domain ?? '').replace(/^\./, '').toLowerCase() === host && c.value === value
+      );
+      if (hasHostMatch || (existing.length > 0 && existing.every((c) => c.value === value))) {
+        return;
+      }
+      await ses.cookies.set({
+        url,
+        name,
+        value,
+        path: '/',
+        secure: true,
+      });
+    } catch {
+      // ignore cookie write failures silently
+    }
+  }
+
+  async syncMeshAuthToSession(profileMeta?: {
+    profileId?: string | null;
+    profileRole?: string | null;
+    studentId?: string | null;
+  }): Promise<void> {
+    const ses = session.fromPartition(MESH_PARTITION);
+    const auth = await readMeshSessionAuth(ses);
+
+    this.cachedMeshAuth = {
+      token: auth.token,
+      roleCookie: auth.roleCookie || this.cachedMeshAuth.roleCookie || '2:1',
+      roleId: auth.roleId || this.cachedMeshAuth.roleId || '1',
+      profileId:
+        (profileMeta?.profileId ?? '').trim() ||
+        auth.profileId ||
+        this.cachedMeshAuth.profileId,
+      profileType:
+        (profileMeta?.profileRole ?? '').trim() ||
+        this.cachedMeshAuth.profileType ||
+        'student',
+      studentId:
+        (profileMeta?.studentId ?? '').trim() ||
+        auth.studentId ||
+        this.cachedMeshAuth.studentId,
+    };
+
+    if (!this.cachedMeshAuth.token) {
+      return;
+    }
+
+    this.syncingMeshCookies = true;
+    try {
+      const uchebnikPairs: Array<[string, string]> = [
+        ['aupd_token', this.cachedMeshAuth.token],
+        ['auth_token', this.cachedMeshAuth.token],
+        ['aupd_current_role', this.cachedMeshAuth.roleCookie],
+        ['profile_id', this.cachedMeshAuth.profileId],
+        ['student_id', this.cachedMeshAuth.studentId],
+      ];
+      const schoolPairs: Array<[string, string]> = [
+        ['auth_token', this.cachedMeshAuth.token],
+        ['profile_id', this.cachedMeshAuth.profileId],
+        ['student_id', this.cachedMeshAuth.studentId],
+      ];
+      for (const [name, val] of uchebnikPairs) {
+        if (val) {
+          await this.setCookieIfChanged(ses, 'https://uchebnik.mos.ru', name, val);
+        }
+      }
+      for (const [name, val] of schoolPairs) {
+        if (val) {
+          await this.setCookieIfChanged(ses, 'https://school.mos.ru', name, val);
+        }
+      }
+    } finally {
+      this.syncingMeshCookies = false;
+    }
+  }
+
   private scheduleAutoMeshSync(url: string): void {
-    if (!this.onMeshPageSettled || !isMeshHost(url)) return;
+    if (!isMeshHost(url)) return;
+    void this.syncMeshAuthToSession();
+    if (!this.onMeshPageSettled) return;
     if (this.meshSyncDebounce) {
       clearTimeout(this.meshSyncDebounce);
     }
@@ -161,11 +284,70 @@ export class BrowserManager {
   attachWindow(win: BrowserWindow): void {
     this.mainWindow = win;
     const ses = session.fromPartition(MESH_PARTITION);
-    ses.setPermissionRequestHandler((_wc, permission, callback) => {
-      // Allow basic web permissions only if safe; deny dangerous ones by default
-      const allowed = new Set(['clipboard-read', 'fullscreen']);
-      callback(allowed.has(permission));
-    });
+    if (!this.sessionConfigured) {
+      this.sessionConfigured = true;
+      ses.setUserAgent(MOS_USER_AGENT);
+      ses.setPermissionRequestHandler((_wc, permission, callback) => {
+        // Allow basic web permissions only if safe; deny dangerous ones by default
+        const allowed = new Set(['clipboard-read', 'fullscreen']);
+        callback(allowed.has(permission));
+      });
+      ses.webRequest.onBeforeSendHeaders(
+        {
+          urls: [
+            'https://uchebnik.mos.ru/cms/*',
+            'https://uchebnik.mos.ru/api/*',
+            'https://uchebnik.mos.ru/lrs-dhw/*',
+            'https://school.mos.ru/api/*',
+            'https://dnevnik.mos.ru/ej/*',
+            'https://dnevnik.mos.ru/api/*',
+          ],
+        },
+        (details, callback) => {
+          const requestHeaders = applyMeshAuthHeaders(
+            details.url,
+            details.method,
+            details.requestHeaders,
+            this.cachedMeshAuth
+          );
+          callback({ requestHeaders });
+        }
+      );
+      ses.cookies.on('changed', (_event, cookie, _cause, removed) => {
+        if (this.syncingMeshCookies) return;
+        const dom = (cookie.domain ?? '').replace(/^\./, '').toLowerCase();
+        if (dom !== 'mos.ru' && !dom.endsWith('.mos.ru')) return;
+        if (
+          cookie.name !== 'aupd_token' &&
+          cookie.name !== 'auth_token' &&
+          cookie.name !== 'aupd_current_role'
+        ) {
+          return;
+        }
+        if (
+          !removed &&
+          cookie.name !== 'aupd_current_role' &&
+          cookie.value === this.cachedMeshAuth.token
+        ) {
+          return;
+        }
+        if (
+          !removed &&
+          cookie.name === 'aupd_current_role' &&
+          cookie.value === this.cachedMeshAuth.roleCookie
+        ) {
+          return;
+        }
+        if (this.cookieSyncDebounce) {
+          clearTimeout(this.cookieSyncDebounce);
+        }
+        this.cookieSyncDebounce = setTimeout(() => {
+          this.cookieSyncDebounce = null;
+          void this.syncMeshAuthToSession();
+        }, 150);
+      });
+      void this.syncMeshAuthToSession();
+    }
 
     if (this.tabs.size === 0) {
       this.createTab(MESH_HOME_URL, true);
@@ -180,10 +362,20 @@ export class BrowserManager {
   }
 
   destroyAll(): void {
+    if (this.meshSyncDebounce) {
+      clearTimeout(this.meshSyncDebounce);
+      this.meshSyncDebounce = null;
+    }
+    if (this.cookieSyncDebounce) {
+      clearTimeout(this.cookieSyncDebounce);
+      this.cookieSyncDebounce = null;
+    }
     this.unmountCurrentView();
     for (const tab of this.tabs.values()) {
       try {
-        tab.view.webContents.close();
+        if (!tab.view.webContents.isDestroyed()) {
+          tab.view.webContents.close();
+        }
       } catch {
         // ignore
       }
@@ -258,7 +450,6 @@ export class BrowserManager {
     const check = isAllowedBrowserUrl(initialUrl);
     const safeUrl = check.ok && check.normalized ? check.normalized : MESH_HOME_URL;
 
-    const id = `tab_${crypto.randomUUID().slice(0, 8)}`;
     const view = new WebContentsView({
       webPreferences: {
         partition: MESH_PARTITION,
@@ -269,11 +460,24 @@ export class BrowserManager {
       },
     });
 
+    const tab = this.registerManagedTab(view, safeUrl, activate);
+
+    void view.webContents.loadURL(safeUrl, loadOptions).catch(() => {
+      tab.loading = false;
+      this.emitTabs();
+    });
+
+    return this.toTabInfo(tab);
+  }
+
+  private registerManagedTab(view: WebContentsView, initialUrl: string, activate: boolean): ManagedTab {
+    const id = `tab_${crypto.randomUUID().slice(0, 8)}`;
+
     const tab: ManagedTab = {
       id,
       view,
       title: 'Новая вкладка',
-      url: safeUrl,
+      url: initialUrl,
       loading: true,
       favicon: null,
       errorText: null,
@@ -282,69 +486,27 @@ export class BrowserManager {
 
     const wc = view.webContents;
 
-    // Open target="_blank" and async window.open('', '_blank') popups cleanly inside embedded tabs,
-    // preserving referrer and POST form data when present (e.g. LRS / SSO launch buttons on school.mos.ru)
+    // Adopt target="_blank" and async window.open() popups natively as WebContentsView tabs,
+    // preserving window.opener, Referer, POST body, and single-use SSO/LRS tokens
     wc.setWindowOpenHandler((details) => {
-      const { url, referrer, postBody } = details;
-      if (!url || url === 'about:blank') {
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            show: false,
-            width: 100,
-            height: 100,
-            skipTaskbar: true,
-          },
-        };
+      const targetUrl = (details.url || '').trim();
+      if (targetUrl && targetUrl !== 'about:blank') {
+        const verdict = isAllowedBrowserUrl(targetUrl);
+        if (!verdict.ok) {
+          return { action: 'deny' };
+        }
       }
-      const verdict = isAllowedBrowserUrl(url);
-      if (verdict.ok && verdict.normalized) {
-        const opts: Electron.LoadURLOptions = {};
-        if (referrer?.url) {
-          opts.httpReferrer = referrer.url;
-        } else if (tab.url) {
-          opts.httpReferrer = tab.url;
-        }
-        if (postBody?.data && postBody.data.length > 0) {
-          opts.postData = postBody.data as Electron.LoadURLOptions['postData'];
-          if (postBody.contentType) {
-            opts.extraHeaders = `Content-Type: ${postBody.contentType}`;
-          }
-        }
-        this.createTab(verdict.normalized, true, opts);
-      }
-      return { action: 'deny' };
-    });
-
-    wc.on('did-create-window', (childWin) => {
-      let handedOff = false;
-      const handoffUrl = (rawUrl: string) => {
-        if (handedOff || !rawUrl || rawUrl === 'about:blank') return;
-        const verdict = isAllowedBrowserUrl(rawUrl);
-        handedOff = true;
-        if (verdict.ok && verdict.normalized) {
-          this.createTab(verdict.normalized, true, tab.url ? { httpReferrer: tab.url } : undefined);
-        }
-        try {
-          if (!childWin.isDestroyed()) childWin.close();
-        } catch {
-          // ignore
-        }
+      return {
+        action: 'allow',
+        outlivesOpener: true,
+        createWindow: (options) => {
+          const childView = new WebContentsView(
+            options as unknown as Electron.WebContentsViewConstructorOptions
+          );
+          this.registerManagedTab(childView, targetUrl || 'about:blank', true);
+          return childView.webContents;
+        },
       };
-      childWin.webContents.on('will-navigate', (ev, navUrl) => {
-        if (navUrl && navUrl !== 'about:blank') {
-          ev.preventDefault();
-          handoffUrl(navUrl);
-        }
-      });
-      childWin.webContents.on('did-navigate', (_ev, navUrl) => handoffUrl(navUrl));
-      setTimeout(() => {
-        try {
-          if (!childWin.isDestroyed()) childWin.close();
-        } catch {
-          // ignore
-        }
-      }, 6000);
     });
 
     // Block dangerous protocols on navigation
@@ -501,19 +663,32 @@ export class BrowserManager {
       this.scheduleAutoMeshSync(url);
     });
 
+    wc.on('destroyed', () => {
+      if (!this.tabs.has(id)) return;
+      if (this.mountedTabId === id) {
+        this.mountedTabId = null;
+      }
+      this.tabs.delete(id);
+      if (this.tabs.size === 0) {
+        this.activeTabId = null;
+        this.createTab(MESH_HOME_URL, true);
+        return;
+      }
+      if (this.activeTabId === id) {
+        this.activeTabId = Array.from(this.tabs.keys())[0] ?? null;
+      }
+      this.syncViewAttachment();
+      this.emitTabs();
+    });
+
     this.tabs.set(id, tab);
     if (activate || !this.activeTabId) {
       this.activeTabId = id;
     }
 
-    void wc.loadURL(safeUrl, loadOptions).catch(() => {
-      tab.loading = false;
-      this.emitTabs();
-    });
-
     this.syncViewAttachment();
     this.emitTabs();
-    return this.toTabInfo(tab);
+    return tab;
   }
 
   closeTab(tabId: string): void {
@@ -523,12 +698,14 @@ export class BrowserManager {
     if (this.mountedTabId === tabId) {
       this.unmountCurrentView();
     }
+    this.tabs.delete(tabId);
     try {
-      tab.view.webContents.close();
+      if (!tab.view.webContents.isDestroyed()) {
+        tab.view.webContents.close();
+      }
     } catch {
       // ignore
     }
-    this.tabs.delete(tabId);
 
     if (this.tabs.size === 0) {
       this.activeTabId = null;
@@ -557,7 +734,8 @@ export class BrowserManager {
 
   private toTabInfo(tab: ManagedTab): BrowserTabInfo {
     const wc = tab.view.webContents;
-    const nav = wc.navigationHistory;
+    const destroyed = wc.isDestroyed();
+    const nav = destroyed ? null : wc.navigationHistory;
     return {
       id: tab.id,
       title: tab.title || tab.url,
@@ -905,6 +1083,11 @@ export class BrowserManager {
       try {
         const apiRes = await fetchFullMeshSnapshot(ses, previous);
         if (apiRes.snapshot) {
+          await this.syncMeshAuthToSession({
+            profileId: apiRes.snapshot.profileId,
+            profileRole: apiRes.snapshot.profileRole,
+            studentId: apiRes.snapshot.studentId,
+          });
           return apiRes.snapshot;
         }
       } catch {
@@ -927,6 +1110,11 @@ export class BrowserManager {
       try {
         const apiRes = await fetchFullMeshSnapshot(ses, previous);
         if (apiRes.snapshot) {
+          await this.syncMeshAuthToSession({
+            profileId: apiRes.snapshot.profileId,
+            profileRole: apiRes.snapshot.profileRole,
+            studentId: apiRes.snapshot.studentId,
+          });
           return apiRes.snapshot;
         }
       } catch {
@@ -957,10 +1145,12 @@ export class BrowserManager {
     },
     profileMeta?: { profileId?: string | null; profileRole?: string | null; studentId?: string | null }
   ): Promise<{ ok: boolean; url?: string; error?: string }> {
+    await this.syncMeshAuthToSession(profileMeta);
+
     const hwEid = (params.homeworkEntryId ?? '').trim();
     const matUuid = (params.materialUuid ?? '').trim();
     const rawFallback = (params.fallbackUrl ?? '').trim();
-    const fallbackUrl = /\/cms\//i.test(rawFallback)
+    const fallbackUrl = isBlockedRawApiUrl(rawFallback)
       ? `${MESH_HOME_URL}/diary/homeworks`
       : rawFallback;
 
@@ -974,11 +1164,13 @@ export class BrowserManager {
         profileType: profileMeta?.profileRole ?? 'student',
         studentId: profileMeta?.studentId ?? undefined,
       });
-      if (resolved.ok && resolved.url && !/\/cms\//i.test(resolved.url)) {
+      if (resolved.ok && resolved.url && !isBlockedRawApiUrl(resolved.url)) {
         const tab = this.getActiveTab();
         tab.errorText = null;
         try {
-          await tab.view.webContents.loadURL(resolved.url, { httpReferrer: `${MESH_HOME_URL}/` });
+          await tab.view.webContents.loadURL(resolved.url, {
+            httpReferrer: `${MESH_HOME_URL}/diary/homeworks`,
+          });
         } catch (err) {
           // Electron rejects loadURL with ERR_ABORTED (-3) when an SSO/launcher 302 redirect fires mid-load
           const msg = err instanceof Error ? err.message : String(err);
@@ -989,7 +1181,7 @@ export class BrowserManager {
         }
 
         const waitStart = Date.now();
-        while (tab.view.webContents.isLoading() && Date.now() - waitStart < 2500) {
+        while (tab.view.webContents.isLoading() && Date.now() - waitStart < 4000) {
           await new Promise((r) => setTimeout(r, 150));
         }
         await new Promise((r) => setTimeout(r, 700));
@@ -1002,7 +1194,7 @@ export class BrowserManager {
           .executeJavaScript(`(document.body?.innerText || '').trim().slice(0, 350)`, true)
           .catch(() => '')) as string;
         const landedOnError =
-          /\/cms\//i.test(tab.url) ||
+          isBlockedRawApiUrl(tab.url) ||
           /^unauthorized$/i.test(bodyCheck) ||
           /authentication_error|"status"\s*:\s*401|ссылка.*недействит/i.test(bodyCheck);
 

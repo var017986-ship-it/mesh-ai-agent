@@ -20,6 +20,7 @@ import {
 } from './plusVibeClient';
 import { runBrowserSubagent } from './browserSubagent';
 import { computeNextRunAt, parseAutomationCommand } from '../automations/scheduleParser';
+import { isBlockedRawApiUrl } from '../mesh/meshApiClient';
 import type { NotificationService } from '../notifications/notificationService';
 import type { ChatStreamDelta } from '../../shared/ipc';
 
@@ -522,7 +523,7 @@ export class AgentOrchestrator {
             if (scope === 'all' || scope === 'tasks') {
               payload.tasks = snapshot.tasks.slice(0, 60).map((t) => ({
                 ...t,
-                sourceUrl: /\/cms\//i.test(t.sourceUrl)
+                sourceUrl: isBlockedRawApiUrl(t.sourceUrl)
                   ? 'https://school.mos.ru/diary/homeworks'
                   : t.sourceUrl,
                 canDirectLaunch: Boolean(t.homeworkEntryId && t.materialUuid),
@@ -563,7 +564,11 @@ export class AgentOrchestrator {
 
             const snapshot = this.db.getMeshSnapshot();
             let matchedTask = launchTaskId ? snapshot.tasks.find((t) => t.id === launchTaskId) : undefined;
-            if (!matchedTask && startUrl && /\/cms\//i.test(startUrl)) {
+            if (
+              !matchedTask &&
+              startUrl &&
+              (isBlockedRawApiUrl(startUrl) || /\/cms\/materials\/[^/?#]+\/launch/i.test(startUrl))
+            ) {
               matchedTask = snapshot.tasks.find(
                 (t) =>
                   t.sourceUrl === startUrl ||
@@ -603,7 +608,7 @@ export class AgentOrchestrator {
               }
             }
 
-            if (startUrl && /\/cms\//i.test(startUrl)) {
+            if (startUrl && isBlockedRawApiUrl(startUrl)) {
               startUrl = 'https://school.mos.ru/diary/homeworks';
             }
 

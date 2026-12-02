@@ -273,7 +273,10 @@ export const App: React.FC = () => {
 
   const handleLaunchTask = async (task: MeshTaskItem) => {
     setActiveView('browser');
-    const safeFallback = /\/cms\//i.test(task.sourceUrl)
+    const isRawCms =
+      /\/cms\//i.test(task.sourceUrl) &&
+      !/\/cms\/materials\/[^/?#]+\/launch(\/|\?|$)/i.test(task.sourceUrl);
+    const safeFallback = isRawCms
       ? 'https://school.mos.ru/diary/homeworks'
       : task.sourceUrl;
     if (task.homeworkEntryId && task.materialUuid) {

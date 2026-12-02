@@ -8,6 +8,7 @@ import type {
 import { browserToolCallSchema } from '../../shared/schemas';
 import { sanitizeUrlForLog } from '../../shared/redact';
 import type { BrowserManager } from '../browser/browserManager';
+import { isBlockedRawApiUrl } from '../mesh/meshApiClient';
 import { evaluatePolicy } from '../policy/policyEngine';
 import {
   PlusVibeApiError,
@@ -212,7 +213,7 @@ function detectApiErrorHint(inspection: PageInspection): string | undefined {
   const isApiErr =
     /authentication_error|"not authorized"|"status"\s*:\s*401|access denied/i.test(txt) ||
     (txt.length < 220 && /^unauthorized$/i.test(txt)) ||
-    /\/cms\//i.test(inspection.url) ||
+    isBlockedRawApiUrl(inspection.url) ||
     (/\/launcher\/authenticate/i.test(inspection.url) && inspection.elements.length === 0 && /unauthor|401|ошибк|недействит/i.test(txt));
   if (!isApiErr) return undefined;
   return 'Страница вернула 401 Not authorized (/cms/ или ошибка авторизации uchebnik.mos.ru). Сначала попробуй один раз открыть https://uchebnik.mos.ru (чтобы прошла SSO-авторизация Библиотеки МЭШ; если там форма входа — остановись и попроси пользователя войти). Если на uchebnik.mos.ru вход уже выполнен, а кнопка «Перейти» из дневника всё равно открывает /cms/ с 401 — прекрати повторы и честно сообщи пользователю, что этот материал (например «В разработке») закрыт ошибкой 401 со стороны самого МЭШ.';
@@ -238,13 +239,13 @@ async function executeSingleBrowserTool(
 }> {
   switch (call.tool) {
     case 'navigate': {
-      if (/\/cms\//i.test(call.url)) {
+      if (isBlockedRawApiUrl(call.url)) {
         return {
           summary: 'Пропущен прямой переход на служебный CMS/API URL (нужен запуск через school.mos.ru)',
           payload: {
             ok: false,
             error:
-              'Прямое открытие uchebnik.mos.ru/cms/... вызывает 401 Not authorized. Откройте https://school.mos.ru/diary/homeworks и нажмите кнопку запуска задания («Перейти» / «Выполнить») в дневнике.',
+              'Прямое открытие служебного CMS/API URL вызывает 401 Not authorized. Откройте https://school.mos.ru/diary/homeworks и нажмите кнопку запуска задания («Перейти» / «Выполнить») в дневнике.',
           },
         };
       }

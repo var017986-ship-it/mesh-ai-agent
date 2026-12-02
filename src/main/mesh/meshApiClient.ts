@@ -24,8 +24,11 @@ export interface ParsedHomeworksBundle {
 }
 
 const MESH_BASE_URL = 'https://school.mos.ru';
-const MOS_USER_AGENT =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const CHROME_VERSION =
+  typeof process !== 'undefined' && process.versions?.chrome
+    ? process.versions.chrome
+    : '136.0.0.0';
+export const MOS_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VERSION} Safari/537.36`;
 
 function stableId(prefix: string, seed: string): string {
   return `${prefix}_${crypto.createHash('sha1').update(seed).digest('hex').slice(0, 12)}`;
@@ -141,6 +144,7 @@ export function isBlockedRawApiUrl(url: string): boolean {
   const lower = url.toLowerCase();
   if (!lower) return false;
   if (lower.includes('/api/launcher/')) return false;
+  if (/\/cms\/materials\/[^/?#]+\/launch(\/|\?|$)/i.test(lower)) return false;
   return (
     /\/cms\//i.test(lower) ||
     /\/api\/(ej|family|mes)\//i.test(lower) ||
@@ -715,13 +719,67 @@ export function extractUrlFromAdditionalMaterials(rawJson: unknown, targetUuid =
   return '';
 }
 
-interface MeshCookieAuth {
+export interface MeshCookieAuth {
   token: string;
   roleCookie: string;
   roleId: string;
+  profileId: string;
+  studentId: string;
 }
 
-async function readMeshSessionAuth(ses: Session): Promise<MeshCookieAuth> {
+export interface MeshHeaderAuthState {
+  token: string;
+  roleId: string;
+  profileId: string;
+  profileType: string;
+}
+
+const MESH_HEADER_HOSTS = new Set(['uchebnik.mos.ru', 'school.mos.ru', 'dnevnik.mos.ru']);
+const MESH_HEADER_PATH_RE = /^\/(cms|api|lrs-dhw|ej)(\/|$)/i;
+
+export function applyMeshAuthHeaders(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  auth: MeshHeaderAuthState
+): Record<string, string> {
+  if (!auth.token || method.toUpperCase() === 'OPTIONS') {
+    return headers;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return headers;
+  }
+  if (parsed.protocol !== 'https:') return headers;
+  if (!MESH_HEADER_HOSTS.has(parsed.hostname.toLowerCase())) return headers;
+  if (!MESH_HEADER_PATH_RE.test(parsed.pathname)) return headers;
+
+  const next: Record<string, string> = { ...headers };
+  const hasHeader = (name: string): boolean => {
+    const target = name.toLowerCase();
+    return Object.keys(next).some((k) => k.toLowerCase() === target);
+  };
+  const setIfMissing = (name: string, value: string): void => {
+    if (value && !hasHeader(name)) {
+      next[name] = value;
+    }
+  };
+
+  setIfMissing('Authorization', `Bearer ${auth.token}`);
+  setIfMissing('Auth-Token', auth.token);
+  if (auth.roleId) {
+    setIfMissing('X-Mes-RoleId', auth.roleId);
+  }
+  if (!parsed.pathname.toLowerCase().includes('/additional_materials')) {
+    if (auth.profileId) setIfMissing('Profile-Id', auth.profileId);
+    if (auth.profileType) setIfMissing('Profile-Type', auth.profileType);
+  }
+  return next;
+}
+
+export async function readMeshSessionAuth(ses: Session): Promise<MeshCookieAuth> {
   const cookies = await ses.cookies.get({});
   const mosCookies = cookies.filter((c) => {
     const dom = (c.domain ?? '').replace(/^\./, '').toLowerCase();
@@ -749,6 +807,8 @@ async function readMeshSessionAuth(ses: Session): Promise<MeshCookieAuth> {
     token: aupdToken || authToken,
     roleCookie,
     roleId,
+    profileId: pickMosCookie('profile_id'),
+    studentId: pickMosCookie('student_id'),
   };
 }
 
@@ -760,13 +820,14 @@ function buildMeshHeaders(
     profileType?: string;
     includeProfileHeaders?: boolean;
     globalRoleId?: string;
+    referer?: string;
   }
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json, text/plain, */*',
     'X-Mes-Subsystem': opts?.subsystem ?? 'familyweb',
     'User-Agent': MOS_USER_AGENT,
-    Referer: `${MESH_BASE_URL}/diary/schedules/day`,
+    Referer: opts?.referer ?? `${MESH_BASE_URL}/diary/schedules/day`,
   };
   if (auth.token) {
     headers.Authorization = `Bearer ${auth.token}`;
@@ -993,6 +1054,7 @@ export async function resolveMaterialLaunchUrl(
           profileId: pid,
           profileType: role,
           includeProfileHeaders: true,
+          referer: `${MESH_BASE_URL}/diary/homeworks`,
         }),
         redirect: 'manual',
         credentials: 'include',
@@ -1018,6 +1080,7 @@ export async function resolveMaterialLaunchUrl(
           subsystem: 'familyweb',
           includeProfileHeaders: false,
           globalRoleId: auth.roleId,
+          referer: `${MESH_BASE_URL}/diary/homeworks`,
         }),
         'Content-Type': 'application/json;charset=UTF-8',
       },
@@ -1046,6 +1109,7 @@ export async function resolveMaterialLaunchUrl(
       profileId: profileIds[0],
       profileType: role,
       includeProfileHeaders: true,
+      referer: `${MESH_BASE_URL}/diary/homeworks`,
     }),
     redirect: 'manual',
     credentials: 'include',

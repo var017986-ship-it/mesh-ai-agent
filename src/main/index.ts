@@ -5,6 +5,7 @@ import { LocalDatabase } from './persistence/database';
 import { SecretsService, type SecretCryptoBackend } from './secrets/secretsService';
 import { PlusVibeClient } from './ai/plusVibeClient';
 import { BrowserManager } from './browser/browserManager';
+import { MOS_USER_AGENT } from './mesh/meshApiClient';
 import { AgentOrchestrator } from './ai/agentOrchestrator';
 import { SchedulerService } from './automations/schedulerService';
 import { NotificationService } from './notifications/notificationService';
@@ -26,6 +27,7 @@ const electronSafeStorageBackend: SecretCryptoBackend = {
 
 async function bootstrap(): Promise<void> {
   await app.whenReady();
+  app.userAgentFallback = MOS_USER_AGENT;
 
   const userDataDir = app.getPath('userData');
   const db = new LocalDatabase({
@@ -36,6 +38,12 @@ async function bootstrap(): Promise<void> {
   const secrets = new SecretsService(userDataDir, electronSafeStorageBackend);
   const client = new PlusVibeClient();
   const browser = new BrowserManager();
+  const initialSnapshot = db.getMeshSnapshot();
+  browser.seedMeshProfileMeta({
+    profileId: initialSnapshot.profileId,
+    profileRole: initialSnapshot.profileRole,
+    studentId: initialSnapshot.studentId,
+  });
 
   const windows = new WindowManager({
     getSettings: () => db.getSettings(),
