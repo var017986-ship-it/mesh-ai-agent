@@ -54,4 +54,11 @@ describe('Automation Schedule Parser', () => {
     expect(d.getHours()).toBe(18);
     expect(d.getMinutes()).toBe(0);
   });
+
+  it('does not treat one-off homework commands mentioning weekday and "по <subject>" as weekly automation', () => {
+    expect(parseAutomationCommand('выполни мне цдз на пятницу по теории вероятности').kind).toBe('none');
+    expect(parseAutomationCommand('помоги подготовиться на среду по алгебре').kind).toBe('none');
+    expect(parseAutomationCommand('По пятницам в 18:00 выполняй ЦДЗ по алгебре').kind).toBe('create');
+    expect(parseAutomationCommand('Каждую пятницу в 18:00 проверяй ЦДЗ').kind).toBe('create');
+  });
 });

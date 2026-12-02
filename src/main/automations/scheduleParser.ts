@@ -111,7 +111,9 @@ export function parseAutomationCommand(rawText: string, now = new Date()): Parse
   const isDaily = /(каждый\s+день|ежедневно)/i.test(lower);
   const isWeekdays = /(по\s+будням|каждый\s+будний\s+день|в\s+будни)/i.test(lower);
   const isWeekends = /(по\s+выходным|в\s+выходные)/i.test(lower);
-  const isWeeklyTrigger = /(кажд(ый|ую|ое)\s+|по\s+)/i.test(lower);
+  const isWeeklyTrigger =
+    /(?:кажд(?:ый|ую|ое|ые)|еженедельно)\s+/i.test(lower) ||
+    /(?:^|[^\p{L}])по\s+(?:понедельник|вторник|сред|четверг|пятниц|суббот|воскресень|пн|вт|ср|чт|пт|сб|вс)/iu.test(lower);
   const isTomorrow = /(?:^|[^\p{L}])завтра(?:$|[^\p{L}])/iu.test(lower) && /(?:^|[^\p{L}])в\s*\d{1,2}/iu.test(lower);
 
   const matchedDays = DAY_PATTERNS.filter((d) => d.regex.test(lower));
