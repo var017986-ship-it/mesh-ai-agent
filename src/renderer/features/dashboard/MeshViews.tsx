@@ -9,18 +9,44 @@ import {
   GraduationCap,
   RefreshCw,
   Sparkles,
+  Zap,
 } from 'lucide-react';
-import type { MeshSnapshot, MeshTaskItem, NavSection } from '../../../shared/types';
+import type {
+  AgentMode,
+  MeshScheduleItem,
+  MeshSnapshot,
+  MeshTaskItem,
+  NavSection,
+} from '../../../shared/types';
 
 interface MeshViewsProps {
   section: Extract<NavSection, 'diary' | 'schedule' | 'grades' | 'tasks' | 'textbooks'>;
+  mode: AgentMode;
   mesh: MeshSnapshot;
   syncing: boolean;
   onSyncNow: () => void;
   onOpenBrowserUrl: (url: string) => void;
   onLaunchTask: (task: MeshTaskItem) => void;
   onSolveTask: (task: MeshTaskItem) => void;
+  onAutoSolveLesson: (lesson: MeshScheduleItem, matchedTask?: MeshTaskItem) => void;
+  onAutoSolveDayCdz: (items: Array<{ lesson: MeshScheduleItem; matchedTask?: MeshTaskItem }>) => void;
   onAskAgent: (command: string) => void;
+}
+
+function findMatchingCdzForLesson(lesson: MeshScheduleItem, tasks: MeshTaskItem[]): MeshTaskItem | undefined {
+  const subj = lesson.subject.toLowerCase().trim();
+  const sameDateCdz = tasks.find(
+    (t) => t.dueDate === lesson.date && t.subject.toLowerCase().trim() === subj && t.isCdz
+  );
+  if (sameDateCdz) return sameDateCdz;
+  const sameDateAny = tasks.find((t) => t.dueDate === lesson.date && t.subject.toLowerCase().trim() === subj);
+  if (sameDateAny?.isCdz) return sameDateAny;
+  return tasks.find((t) => t.isCdz && t.subject.toLowerCase().trim() === subj && t.status !== 'completed');
+}
+
+function lessonHasCdz(lesson: MeshScheduleItem, matchedTask?: MeshTaskItem): boolean {
+  if (matchedTask?.isCdz) return true;
+  return /(?:цдз|цу\s*дз|цифров\w*\s+домашн|онлайн-?тест|тренаж[её]р)/iu.test(lesson.homeworkSummary || '');
 }
 
 function moscowDateIso(offsetDays = 0): string {
@@ -48,12 +74,15 @@ function formatRuDate(iso: string): string {
 
 export const MeshViews: React.FC<MeshViewsProps> = ({
   section,
+  mode,
   mesh,
   syncing,
   onSyncNow,
   onOpenBrowserUrl,
   onLaunchTask,
   onSolveTask,
+  onAutoSolveLesson,
+  onAutoSolveDayCdz,
   onAskAgent,
 }) => {
   const todayIso = moscowDateIso(0);
@@ -89,6 +118,17 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
       return true;
     });
   }, [mesh.tasks, taskFilter]);
+
+  const scheduleCdzEntries = useMemo(() => {
+    const out: Array<{ lesson: MeshScheduleItem; matchedTask?: MeshTaskItem }> = [];
+    for (const lesson of filteredSchedule) {
+      const matchedTask = findMatchingCdzForLesson(lesson, mesh.tasks);
+      if (lessonHasCdz(lesson, matchedTask)) {
+        out.push({ lesson, matchedTask });
+      }
+    }
+    return out;
+  }, [filteredSchedule, mesh.tasks]);
 
   const subjectAverages = useMemo(() => {
     const map = new Map<string, { sum: number; weight: number; count: number }>();
@@ -285,9 +325,21 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
       {(section === 'schedule' || section === 'diary') && (
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <div style={{ fontWeight: 600 }}>Расписание</div>
               <span className="badge">{filteredSchedule.length} уроков</span>
+              {mode === 'autonomous' && scheduleCdzEntries.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ padding: '4px 10px', fontSize: 12 }}
+                  onClick={() => onAutoSolveDayCdz(scheduleCdzEntries)}
+                  title="Создать чат, открыть Split View браузера и автоматически решить все ЦДЗ выбранного расписания"
+                >
+                  <Zap size={13} />
+                  <span>Авто решение ЦДЗ ({scheduleCdzEntries.length})</span>
+                </button>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: 4 }}>
@@ -367,20 +419,38 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
                           </div>
                         )}
                       </div>
-                      <button
-                        type="button"
-                        className="btn"
-                        onClick={() =>
-                          onAskAgent(
-                            `Помоги подготовиться к уроку «${item.subject}»${
-                              item.homeworkSummary ? ` и разбери домашнее задание: ${item.homeworkSummary}` : '.'
-                            }`
-                          )
-                        }
-                      >
-                        <Sparkles size={13} />
-                        <span>ИИ</span>
-                      </button>
+                      <div style={{ display: 'flex', gap: 6, flexShrink: 0, flexWrap: 'wrap' }}>
+                        {mode === 'autonomous' &&
+                          (() => {
+                            const matchedTask = findMatchingCdzForLesson(item, mesh.tasks);
+                            if (!lessonHasCdz(item, matchedTask)) return null;
+                            return (
+                              <button
+                                type="button"
+                                className="btn btn-primary"
+                                onClick={() => onAutoSolveLesson(item, matchedTask)}
+                                title="Открыть ЦДЗ в новом чате + браузере справа и автоматически решить с ИИ"
+                              >
+                                <Zap size={13} />
+                                <span>Авто решение ЦДЗ</span>
+                              </button>
+                            );
+                          })()}
+                        <button
+                          type="button"
+                          className="btn"
+                          onClick={() =>
+                            onAskAgent(
+                              `Помоги подготовиться к уроку «${item.subject}»${
+                                item.homeworkSummary ? ` и разбери домашнее задание: ${item.homeworkSummary}` : '.'
+                              }`
+                            )
+                          }
+                        >
+                          <Sparkles size={13} />
+                          <span>ИИ</span>
+                        </button>
+                      </div>
                     </div>
                   </React.Fragment>
                 );

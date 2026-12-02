@@ -9,6 +9,7 @@ import {
   type BrowserTabInfo,
   type ChatMessage,
   type ChatThread,
+  type MeshScheduleItem,
   type MeshSnapshot,
   type MeshTaskItem,
   type ModelInfo,
@@ -232,11 +233,11 @@ export const App: React.FC = () => {
     await loadChatsAndMessages(activeChatId === chatId ? null : activeChatId);
   };
 
-  const dispatchCommand = async (rawText: string) => {
+  const dispatchCommand = async (rawText: string, overrideChatId?: string) => {
     const text = rawText.trim();
     if (!text || sending) return;
 
-    let targetChatId = activeChatId;
+    let targetChatId = overrideChatId ?? activeChatId;
     if (!targetChatId) {
       const created = await window.meshApi.createChat();
       targetChatId = created.id;
@@ -288,12 +289,59 @@ export const App: React.FC = () => {
   };
 
   const handleSolveTask = async (task: MeshTaskItem) => {
+    const created = await window.meshApi.createChat();
+    await window.meshApi.renameChat(created.id, `ЦДЗ: ${task.subject}`);
+    setActiveChatId(created.id);
+    setMessages([]);
+    setChats(await window.meshApi.listChats());
     setActiveView('chat');
     setBrowserSplitOpen(true);
+
     const solvePrompt = task.isCdz
-      ? `Открой и автоматически реши ЦДЗ (id: ${task.id}) по предмету «${task.subject}»: «${task.title}» (${task.dueDate}). Запусти браузерного субагента с launchTaskId="${task.id}" (без startUrl), открой тест через МЭШ API, разбери все задания и выполни их.`
+      ? `Открой и автоматически реши ЦДЗ (id: ${task.id}) по предмету «${task.subject}»: «${task.title}» (${task.dueDate}). Запусти браузерного субагента с launchTaskId="${task.id}" (без startUrl), открой тест через МЭШ API и кликами/вводом выполни все задания.`
       : `Разбери и помоги выполнить задание по предмету «${task.subject}»: «${task.title}». Условие: ${task.description || task.title}`;
-    await dispatchCommand(solvePrompt);
+    await dispatchCommand(solvePrompt, created.id);
+  };
+
+  const handleAutoSolveLesson = async (lesson: MeshScheduleItem, matchedTask?: MeshTaskItem) => {
+    const created = await window.meshApi.createChat();
+    await window.meshApi.renameChat(created.id, `Авто ЦДЗ: ${lesson.subject}`);
+    setActiveChatId(created.id);
+    setMessages([]);
+    setChats(await window.meshApi.listChats());
+    setActiveView('chat');
+    setBrowserSplitOpen(true);
+
+    const prompt = matchedTask
+      ? `Автоматически реши ЦДЗ по предмету «${lesson.subject}» (дата ${lesson.date}, задание «${matchedTask.title}»). Запусти браузерного субагента через invoke_browser_subagent с launchTaskId="${matchedTask.id}" (без ручного startUrl), открой страницу теста в МЭШ, прокликай и выполни все вопросы/задания на сайте до конца.`
+      : `Автоматически найди и реши ЦДЗ / ЦУ ДЗ по уроку «${lesson.subject}» на ${lesson.date} (ДЗ: ${lesson.homeworkSummary || 'см. дневник'}). Сначала проверь get_mesh_diary_data(scope="tasks"), найди нужное ЦДЗ (если есть launchTaskId — передай его), затем запусти invoke_browser_subagent и реши задания прямо на сайте до завершения.`;
+
+    await dispatchCommand(prompt, created.id);
+  };
+
+  const handleAutoSolveDayCdz = async (
+    entries: Array<{ lesson: MeshScheduleItem; matchedTask?: MeshTaskItem }>
+  ) => {
+    if (entries.length === 0) return;
+    const created = await window.meshApi.createChat();
+    await window.meshApi.renameChat(created.id, `Авто ЦДЗ дня (${entries.length})`);
+    setActiveChatId(created.id);
+    setMessages([]);
+    setChats(await window.meshApi.listChats());
+    setActiveView('chat');
+    setBrowserSplitOpen(true);
+
+    const listText = entries
+      .map(
+        ({ lesson, matchedTask }, i) =>
+          `${i + 1}. ${lesson.subject} (${lesson.date})${
+            matchedTask ? ` — launchTaskId="${matchedTask.id}", «${matchedTask.title}»` : ` — ${lesson.homeworkSummary}`
+          }`
+      )
+      .join('\n');
+
+    const prompt = `Автоматически открой и реши все ЦДЗ из расписания по очереди через invoke_browser_subagent (кликай и вводи ответы прямо на сайте до завершения каждого ЦДЗ):\n${listText}`;
+    await dispatchCommand(prompt, created.id);
   };
 
   const handleUpdateSettings = async (next: AppSettings) => {
@@ -415,12 +463,15 @@ export const App: React.FC = () => {
                 activeView === 'textbooks') && (
                 <MeshViews
                   section={activeView}
+                  mode={settings.mode}
                   mesh={mesh}
                   syncing={syncingMesh}
                   onSyncNow={() => void handleSyncMesh(activeView)}
                   onOpenBrowserUrl={(url) => void handleOpenBrowserUrl(url)}
                   onLaunchTask={(task) => void handleLaunchTask(task)}
                   onSolveTask={(task) => void handleSolveTask(task)}
+                  onAutoSolveLesson={(lesson, task) => void handleAutoSolveLesson(lesson, task)}
+                  onAutoSolveDayCdz={(entries) => void handleAutoSolveDayCdz(entries)}
                   onAskAgent={(cmd) => void dispatchCommand(cmd)}
                 />
               )}
