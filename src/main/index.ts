@@ -141,14 +141,17 @@ async function bootstrap(): Promise<void> {
     },
   });
 
+  let isQuitting = false;
   const quitApp = () => {
+    if (isQuitting) return;
+    isQuitting = true;
     windows.setQuitting(true);
     orchestrator.emergencyStop();
     scheduler.stop();
     browser.destroyAll();
     tray?.destroy();
-    db.close();
     windows.destroyAll();
+    db.close();
     app.quit();
   };
 
@@ -188,12 +191,16 @@ async function bootstrap(): Promise<void> {
   });
 
   app.on('before-quit', () => {
-    windows.setQuitting(true);
-    scheduler.stop();
-    db.close();
+    if (!isQuitting) {
+      isQuitting = true;
+      windows.setQuitting(true);
+      scheduler.stop();
+      db.close();
+    }
   });
 
   app.on('window-all-closed', () => {
+    if (isQuitting) return;
     // Keep alive in tray unless explicitly quitting
     if (!db.getSettings().system.minimizeToTray) {
       quitApp();

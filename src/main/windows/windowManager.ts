@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { app, BrowserWindow, screen } from 'electron';
 import { IPC } from '../../shared/ipc';
@@ -42,6 +43,12 @@ export class WindowManager {
     }
 
     const preloadPath = path.join(__dirname, '..', '..', 'preload', 'index.js');
+    const iconCandidates = [
+      path.join(app.getAppPath(), 'build', 'icon.png'),
+      path.join(process.resourcesPath ?? '', 'icon.png'),
+      path.join(__dirname, '..', '..', '..', 'build', 'icon.png'),
+    ];
+    const windowIconPath = iconCandidates.find((p) => p && fs.existsSync(p));
 
     const win = new BrowserWindow({
       width: 1420,
@@ -51,6 +58,7 @@ export class WindowManager {
       show: !startHidden,
       backgroundColor: '#0B0D12',
       title: 'МЭШ AI Agent',
+      icon: windowIconPath,
       autoHideMenuBar: true,
       webPreferences: {
         preload: preloadPath,

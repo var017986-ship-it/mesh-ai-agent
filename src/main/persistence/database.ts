@@ -195,6 +195,7 @@ async function loadSqlJs(wasmPath?: string): Promise<SqlJsStatic> {
 
 export class LocalDatabase {
   private db!: SqlJsDatabase;
+  private closed = false;
   private readonly dbPath: string;
   private readonly wasmPath?: string;
 
@@ -251,6 +252,7 @@ export class LocalDatabase {
   }
 
   persist(): void {
+    if (!this.db || this.closed) return;
     const data = this.db.export();
     const tmpPath = `${this.dbPath}.tmp`;
     fs.writeFileSync(tmpPath, Buffer.from(data));
@@ -258,8 +260,9 @@ export class LocalDatabase {
   }
 
   close(): void {
-    if (this.db) {
+    if (this.db && !this.closed) {
       this.persist();
+      this.closed = true;
       this.db.close();
     }
   }
@@ -292,6 +295,7 @@ export class LocalDatabase {
   }
 
   private queryAll<T>(sql: string, params: unknown[] = []): T[] {
+    if (!this.db || this.closed) return [];
     const stmt = this.db.prepare(sql);
     stmt.bind(params as (string | number | null | Uint8Array)[]);
     const rows: T[] = [];

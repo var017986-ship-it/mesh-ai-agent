@@ -52,6 +52,8 @@ describe('LocalDatabase & SecretsService', () => {
     db2.wipeAll();
     expect(db2.listChats()).toHaveLength(0);
     db2.close();
+    db2.close();
+    expect(db2.getSettings().mode).toBe('safe');
   });
 
   it('encrypts API key via backend and never stores plaintext on disk', () => {
