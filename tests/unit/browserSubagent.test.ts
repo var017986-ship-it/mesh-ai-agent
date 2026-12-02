@@ -89,6 +89,7 @@ function createMockBrowser(initialInspection: PageInspection): BrowserManager {
     goBack: vi.fn(async () => {}),
     goForward: vi.fn(async () => {}),
     reload: vi.fn(async () => {}),
+    clearAiOverlay: vi.fn(async () => {}),
     syncMeshSnapshot: vi.fn(async (prev: MeshSnapshot) => ({
       ...prev,
       connected: true,
@@ -394,5 +395,6 @@ describe('BrowserSubagent & Coordinator', () => {
 
     expect(res.hostFacts.stepsCount).toBe(18);
     expect(res.outcome).toContain('без лимита');
+    expect(browser.clearAiOverlay).toHaveBeenCalled();
   });
 });

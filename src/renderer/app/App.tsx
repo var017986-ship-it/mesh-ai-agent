@@ -233,9 +233,9 @@ export const App: React.FC = () => {
     await loadChatsAndMessages(activeChatId === chatId ? null : activeChatId);
   };
 
-  const dispatchCommand = async (rawText: string, overrideChatId?: string) => {
+  const dispatchCommand = async (rawText: string, overrideChatId?: string, forceReplace = false) => {
     const text = rawText.trim();
-    if (!text || sending) return;
+    if (!text || (sending && !forceReplace)) return;
 
     let targetChatId = overrideChatId ?? activeChatId;
     if (!targetChatId) {
@@ -520,10 +520,21 @@ export const App: React.FC = () => {
               className="composer-box"
               onSubmit={(e) => {
                 e.preventDefault();
+                const text = commandInput.trim();
+                if (!text) {
+                  if (isAgentWorking) {
+                    void window.meshApi.emergencyStopAgent();
+                  }
+                  return;
+                }
                 if (isAgentWorking) {
-                  void window.meshApi.emergencyStopAgent();
+                  void (async () => {
+                    await window.meshApi.emergencyStopAgent();
+                    await new Promise((r) => setTimeout(r, 150));
+                    await dispatchCommand(text, undefined, true);
+                  })();
                 } else {
-                  void dispatchCommand(commandInput);
+                  void dispatchCommand(text);
                 }
               }}
             >
@@ -531,9 +542,13 @@ export const App: React.FC = () => {
                 className="command-input"
                 value={commandInput}
                 onChange={(e) => setCommandInput(e.target.value)}
-                placeholder="Дайте задание ИИ: «Проверь новые задания и покажи, что нужно сделать сегодня» или «Каждый день в 18:00 выполняй ЦДЗ»"
+                onMouseDown={(e) => e.currentTarget.focus()}
+                placeholder={
+                  isAgentWorking
+                    ? 'Введите новую команду (прервёт текущую при отправке) или нажмите «Стоп»...'
+                    : 'Дайте задание ИИ: «Проверь новые задания и покажи, что нужно сделать сегодня» или «Каждый день в 18:00 выполняй ЦДЗ»'
+                }
                 aria-label="Команда для ИИ-агента"
-                disabled={sending}
               />
               <div className="composer-toolbar">
                 <div className="composer-toolbar-left">
@@ -574,26 +589,28 @@ export const App: React.FC = () => {
                   </button>
                 </div>
 
-                {isAgentWorking ? (
-                  <button
-                    type="submit"
-                    className="composer-send-btn stop"
-                    title="Остановить ИИ"
-                    aria-label="Остановить ИИ"
-                  >
-                    <Square size={12} fill="currentColor" />
-                  </button>
-                ) : (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  {isAgentWorking && (
+                    <button
+                      type="button"
+                      className="composer-send-btn stop"
+                      title="Остановить ИИ"
+                      aria-label="Остановить ИИ"
+                      onClick={() => void window.meshApi.emergencyStopAgent()}
+                    >
+                      <Square size={12} fill="currentColor" />
+                    </button>
+                  )}
                   <button
                     type="submit"
                     className="composer-send-btn"
-                    disabled={sending || !commandInput.trim()}
-                    title="Отправить команду ИИ"
+                    disabled={!commandInput.trim()}
+                    title={isAgentWorking ? 'Остановить текущую и отправить новую команду' : 'Отправить команду ИИ'}
                     aria-label="Отправить"
                   >
                     <Send size={14} />
                   </button>
-                )}
+                </div>
               </div>
             </form>
           </div>

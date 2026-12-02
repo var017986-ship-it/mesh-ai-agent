@@ -278,13 +278,55 @@ export class BrowserManager {
 
     const wc = view.webContents;
 
-    // Block popups -> open safely as internal tab
+    // Open target="_blank" and async window.open('', '_blank') popups cleanly inside embedded tabs
     wc.setWindowOpenHandler(({ url }) => {
+      if (!url || url === 'about:blank') {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            show: false,
+            width: 100,
+            height: 100,
+            skipTaskbar: true,
+          },
+        };
+      }
       const verdict = isAllowedBrowserUrl(url);
       if (verdict.ok && verdict.normalized) {
         this.createTab(verdict.normalized, true);
       }
       return { action: 'deny' };
+    });
+
+    wc.on('did-create-window', (childWin) => {
+      let handedOff = false;
+      const handoffUrl = (rawUrl: string) => {
+        if (handedOff || !rawUrl || rawUrl === 'about:blank') return;
+        const verdict = isAllowedBrowserUrl(rawUrl);
+        handedOff = true;
+        if (verdict.ok && verdict.normalized) {
+          this.createTab(verdict.normalized, true);
+        }
+        try {
+          if (!childWin.isDestroyed()) childWin.close();
+        } catch {
+          // ignore
+        }
+      };
+      childWin.webContents.on('will-navigate', (ev, navUrl) => {
+        if (navUrl && navUrl !== 'about:blank') {
+          ev.preventDefault();
+          handoffUrl(navUrl);
+        }
+      });
+      childWin.webContents.on('did-navigate', (_ev, navUrl) => handoffUrl(navUrl));
+      setTimeout(() => {
+        try {
+          if (!childWin.isDestroyed()) childWin.close();
+        } catch {
+          // ignore
+        }
+      }, 6000);
     });
 
     // Block dangerous protocols on navigation
@@ -615,6 +657,10 @@ export class BrowserManager {
 
   async inspectPage(): Promise<PageInspection> {
     const tab = this.getActiveTab();
+    const waitStart = Date.now();
+    while (tab.view.webContents.isLoading() && Date.now() - waitStart < 2000) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
     const raw = (await tab.view.webContents.executeJavaScript(INSPECT_PAGE_SCRIPT, true)) as PageInspection;
     return {
       ...raw,
@@ -645,15 +691,78 @@ export class BrowserManager {
       return { ok: false, detail: 'Не указан elementIndex или selector для клика.' };
     }
 
-    const script = `((sel) => {
+    const script = `(async (sel) => {
       const el = document.querySelector(sel);
       if (!el) return { ok: false, detail: 'Элемент не найден на странице' };
       el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      const rect = el.getBoundingClientRect();
+      const cx = Math.max(8, Math.min(window.innerWidth - 8, rect.left + rect.width / 2));
+      const cy = Math.max(8, Math.min(window.innerHeight - 8, rect.top + rect.height / 2));
+      const label = (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 42);
+
+      // Visual AI cursor & highlight ring
+      let cursor = document.getElementById('__mesh_ai_cursor__');
+      if (!cursor) {
+        cursor = document.createElement('div');
+        cursor.id = '__mesh_ai_cursor__';
+        cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);transform:translate(20px,20px);';
+        cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
+        document.documentElement.appendChild(cursor);
+      }
+      const badge = cursor.querySelector('#__mesh_ai_badge__');
+      if (badge) badge.textContent = label ? 'ИИ: ' + label : 'ИИ кликает';
+      cursor.style.opacity = '1';
+      cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
+
+      let ring = document.getElementById('__mesh_ai_ring__');
+      if (!ring) {
+        ring = document.createElement('div');
+        ring.id = '__mesh_ai_ring__';
+        ring.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #60a5fa;border-radius:8px;box-shadow:0 0 0 4px rgba(59,130,246,0.28);transition:all 180ms ease;';
+        document.documentElement.appendChild(ring);
+      }
+      ring.style.opacity = '1';
+      ring.style.left = Math.max(0, rect.left - 3) + 'px';
+      ring.style.top = Math.max(0, rect.top - 3) + 'px';
+      ring.style.width = Math.max(12, rect.width + 6) + 'px';
+      ring.style.height = Math.max(12, rect.height + 6) + 'px';
+
+      await new Promise((r) => setTimeout(r, 240));
+
+      // Click ripple animation
+      const ripple = document.createElement('div');
+      ripple.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #93c5fd;border-radius:999px;width:16px;height:16px;left:' + (cx - 8) + 'px;top:' + (cy - 8) + 'px;transition:transform 350ms ease,opacity 350ms ease;';
+      document.documentElement.appendChild(ripple);
+      requestAnimationFrame(() => {
+        ripple.style.transform = 'scale(2.8)';
+        ripple.style.opacity = '0';
+      });
+      setTimeout(() => ripple.remove(), 400);
+      setTimeout(() => {
+        const r = document.getElementById('__mesh_ai_ring__');
+        if (r) r.style.opacity = '0';
+      }, 1400);
+
+      el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+      el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
       el.click();
       return { ok: true, detail: 'Нажат элемент: ' + (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };
     })(${JSON.stringify(targetSelector)})`;
 
     return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+  }
+
+  async clearAiOverlay(): Promise<void> {
+    const tab = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    if (!tab) return;
+    try {
+      await tab.view.webContents.executeJavaScript(
+        `['__mesh_ai_cursor__', '__mesh_ai_ring__'].forEach((id) => document.getElementById(id)?.remove());`,
+        true
+      );
+    } catch {
+      // ignore if page unloaded
+    }
   }
 
   async typeText(
@@ -676,6 +785,21 @@ export class BrowserManager {
         return { ok: false, detail: 'Ввод в поле пароля запрещён политикой безопасности' };
       }
       el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      const rect = el.getBoundingClientRect();
+      const cx = Math.max(8, Math.min(window.innerWidth - 8, rect.left + rect.width / 2));
+      const cy = Math.max(8, Math.min(window.innerHeight - 8, rect.top + rect.height / 2));
+      let cursor = document.getElementById('__mesh_ai_cursor__');
+      if (!cursor) {
+        cursor = document.createElement('div');
+        cursor.id = '__mesh_ai_cursor__';
+        cursor.style.cssText = 'position:fixed;left:0;top:0;pointer-events:none;z-index:2147483647;transition:transform 220ms cubic-bezier(0.22,1,0.36,1);';
+        cursor.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" style="filter:drop-shadow(0 2px 6px rgba(37,99,235,0.85))"><path d="M4 2L20 11L12.5 13.5L9.5 21L4 2Z" fill="#3B82F6" stroke="#FFFFFF" stroke-width="1.8" stroke-linejoin="round"/></svg><div id="__mesh_ai_badge__" style="margin-left:16px;margin-top:-6px;padding:2px 8px;border-radius:999px;background:#1d4ed8;color:#fff;font:600 11px/1.3 sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,0.45);border:1px solid rgba(147,197,253,0.7);"></div>';
+        document.documentElement.appendChild(cursor);
+      }
+      const badge = cursor.querySelector('#__mesh_ai_badge__');
+      if (badge) badge.textContent = 'ИИ печатает...';
+      cursor.style.opacity = '1';
+      cursor.style.transform = 'translate(' + cx + 'px,' + cy + 'px)';
       el.focus();
       if (el.isContentEditable) {
         if (clear) el.innerText = '';

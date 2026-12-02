@@ -296,7 +296,7 @@ async function executeSingleBrowserTool(
     }
     case 'click': {
       const res = await browser.clickElement(call.elementIndex, call.selector);
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 900));
       return { summary: res.detail, payload: res };
     }
     case 'type': {
@@ -464,6 +464,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
 
   let outcome = '';
 
+  try {
   for (let step = 0; ; step++) {
     await input.waitIfPaused(input.signal);
     if (input.signal.aborted) {
@@ -471,7 +472,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
     }
 
     stepsCount = step + 1;
-    updateProgress(`Анализ страницы и выбор действия (шаг ${stepsCount})`);
+    updateProgress(`Думаю над следующим шагом (шаг ${stepsCount})...`);
 
     const result = await input.client.chatCompletion({
       baseUrl: settings.api.baseUrl,
@@ -480,6 +481,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
       reasoningEffort: settings.api.reasoningEffort,
       messages,
       tools: BROWSER_SUBAGENT_TOOLS,
+      timeoutMs: 45000,
       signal: input.signal,
     });
 
@@ -654,4 +656,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
       stepsCount,
     },
   };
+  } finally {
+    await input.browser.clearAiOverlay?.();
+  }
 }
