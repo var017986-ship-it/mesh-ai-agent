@@ -8,7 +8,7 @@ import type {
 import { browserToolCallSchema } from '../../shared/schemas';
 import { sanitizeUrlForLog } from '../../shared/redact';
 import type { BrowserManager } from '../browser/browserManager';
-import { isBlockedRawApiUrl } from '../mesh/meshApiClient';
+import { isBlockedRawApiUrl, isMeshIntermediateLaunchUrl } from '../mesh/meshApiClient';
 import { evaluatePolicy } from '../policy/policyEngine';
 import {
   PlusVibeApiError,
@@ -210,13 +210,17 @@ export function describeBrowserToolCall(call: ReturnType<typeof browserToolCallS
 
 function detectApiErrorHint(inspection: PageInspection): string | undefined {
   const txt = (inspection.visibleText || '').trim();
-  const isApiErr =
-    /authentication_error|"not authorized"|"status"\s*:\s*401|access denied/i.test(txt) ||
+  const hasExplicitError =
+    /authentication_error|"not authorized"|"status"\s*:\s*401|access denied|данный материал недоступен/i.test(txt) ||
     (txt.length < 220 && /^unauthorized$/i.test(txt)) ||
-    isBlockedRawApiUrl(inspection.url) ||
-    (/\/launcher\/authenticate/i.test(inspection.url) && inspection.elements.length === 0 && /unauthor|401|ошибк|недействит/i.test(txt));
-  if (!isApiErr) return undefined;
-  return 'Страница вернула 401 Not authorized (/cms/ или ошибка авторизации uchebnik.mos.ru). Сначала попробуй один раз открыть https://uchebnik.mos.ru (чтобы прошла SSO-авторизация Библиотеки МЭШ; если там форма входа — остановись и попроси пользователя войти). Если на uchebnik.mos.ru вход уже выполнен, а кнопка «Перейти» из дневника всё равно открывает /cms/ с 401 — прекрати повторы и честно сообщи пользователю, что этот материал (например «В разработке») закрыт ошибкой 401 со стороны самого МЭШ.';
+    isBlockedRawApiUrl(inspection.url);
+  if (hasExplicitError) {
+    return 'Страница вернула ошибку доступа (401/403 или служебный API). Если в дневнике есть кнопка «Перейти» на карточке задания — вернись на school.mos.ru/diary/homeworks и запусти тест оттуда, либо дождись загрузки. Если ошибка повторяется, честно сообщи пользователю.';
+  }
+  if (isMeshIntermediateLaunchUrl(inspection.url)) {
+    return 'Страница сейчас проходит автоматический редирект авторизации МЭШ (launcher/OAuth/CMS). Вызови wait(3000) и снова inspectPage — скоро откроется сам тест.';
+  }
+  return undefined;
 }
 
 function formatSafePageLocation(rawUrl: string): string {

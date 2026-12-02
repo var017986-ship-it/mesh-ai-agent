@@ -1,7 +1,7 @@
 {
   "name": "mesh-ai-agent",
   "productName": "МЭШ AI Agent",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "Настольный ИИ-помощник для МЭШ со встроенным браузерным агентом, режимами безопасности и локальными автоматизациями",
   "author": "МЭШ AI Agent",
   "license": "MIT",

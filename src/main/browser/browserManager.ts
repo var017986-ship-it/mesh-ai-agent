@@ -14,9 +14,9 @@ import {
   type RawMeshPageData,
 } from '../mesh/meshAdapter';
 import {
-  applyMeshAuthHeaders,
   fetchFullMeshSnapshot,
   isBlockedRawApiUrl,
+  isMeshIntermediateLaunchUrl,
   MOS_USER_AGENT,
   readMeshSessionAuth,
   resolveMaterialLaunchUrl,
@@ -141,17 +141,7 @@ export class BrowserManager {
   private onFindResult?: (res: { activeMatchOrdinal: number; matches: number }) => void;
   private onShortcut?: (action: 'focus-url' | 'toggle-find') => void;
   private meshSyncDebounce: NodeJS.Timeout | null = null;
-  private cookieSyncDebounce: NodeJS.Timeout | null = null;
   private sessionConfigured = false;
-  private syncingMeshCookies = false;
-  private cachedMeshAuth = {
-    token: '',
-    roleCookie: '2:1',
-    roleId: '1',
-    profileId: '',
-    profileType: 'student',
-    studentId: '',
-  };
 
   setListeners(
     onTabsChanged: (tabs: BrowserTabInfo[]) => void,
@@ -165,113 +155,49 @@ export class BrowserManager {
     this.onShortcut = onShortcut;
   }
 
-  seedMeshProfileMeta(meta?: {
-    profileId?: string | null;
-    profileRole?: string | null;
-    studentId?: string | null;
-  }): void {
-    const pid = (meta?.profileId ?? '').trim();
-    const role = (meta?.profileRole ?? '').trim();
-    const sid = (meta?.studentId ?? '').trim();
-    if (pid) this.cachedMeshAuth.profileId = pid;
-    if (role) this.cachedMeshAuth.profileType = role;
-    if (sid) this.cachedMeshAuth.studentId = sid;
-    if (this.sessionConfigured) {
-      void this.syncMeshAuthToSession(meta);
-    }
-  }
-
-  private async setCookieIfChanged(
-    ses: Electron.Session,
-    url: string,
-    name: string,
-    value: string
-  ): Promise<void> {
-    if (!value) return;
+  private async cleanupLegacyMirroredCookies(ses: Electron.Session): Promise<void> {
     try {
-      const host = new URL(url).hostname.toLowerCase();
-      const existing = await ses.cookies.get({ url, name });
-      const hasHostMatch = existing.some(
-        (c) => (c.domain ?? '').replace(/^\./, '').toLowerCase() === host && c.value === value
-      );
-      if (hasHostMatch || (existing.length > 0 && existing.every((c) => c.value === value))) {
-        return;
+      const auth = await readMeshSessionAuth(ses);
+      const uchebnikCookies = await ses.cookies.get({ url: 'https://uchebnik.mos.ru' });
+      const legacyNames = new Set([
+        'aupd_token',
+        'auth_token',
+        'aupd_current_role',
+        'profile_id',
+        'student_id',
+      ]);
+      for (const c of uchebnikCookies) {
+        if ((c.domain ?? '').toLowerCase() === 'uchebnik.mos.ru' && legacyNames.has(c.name)) {
+          try {
+            await ses.cookies.remove('https://uchebnik.mos.ru', c.name);
+          } catch {
+            // ignore cookie removal errors
+          }
+        }
       }
-      await ses.cookies.set({
-        url,
-        name,
-        value,
-        path: '/',
-        secure: true,
-      });
+      if (auth.token) {
+        const schoolCookies = await ses.cookies.get({ url: 'https://school.mos.ru' });
+        for (const c of schoolCookies) {
+          if (
+            (c.domain ?? '').toLowerCase() === 'school.mos.ru' &&
+            c.name === 'auth_token' &&
+            c.value === auth.token
+          ) {
+            try {
+              await ses.cookies.remove('https://school.mos.ru', 'auth_token');
+            } catch {
+              // ignore cookie removal errors
+            }
+          }
+        }
+      }
     } catch {
-      // ignore cookie write failures silently
-    }
-  }
-
-  async syncMeshAuthToSession(profileMeta?: {
-    profileId?: string | null;
-    profileRole?: string | null;
-    studentId?: string | null;
-  }): Promise<void> {
-    const ses = session.fromPartition(MESH_PARTITION);
-    const auth = await readMeshSessionAuth(ses);
-
-    this.cachedMeshAuth = {
-      token: auth.token,
-      roleCookie: auth.roleCookie || this.cachedMeshAuth.roleCookie || '2:1',
-      roleId: auth.roleId || this.cachedMeshAuth.roleId || '1',
-      profileId:
-        (profileMeta?.profileId ?? '').trim() ||
-        auth.profileId ||
-        this.cachedMeshAuth.profileId,
-      profileType:
-        (profileMeta?.profileRole ?? '').trim() ||
-        this.cachedMeshAuth.profileType ||
-        'student',
-      studentId:
-        (profileMeta?.studentId ?? '').trim() ||
-        auth.studentId ||
-        this.cachedMeshAuth.studentId,
-    };
-
-    if (!this.cachedMeshAuth.token) {
-      return;
-    }
-
-    this.syncingMeshCookies = true;
-    try {
-      const uchebnikPairs: Array<[string, string]> = [
-        ['aupd_token', this.cachedMeshAuth.token],
-        ['auth_token', this.cachedMeshAuth.token],
-        ['aupd_current_role', this.cachedMeshAuth.roleCookie],
-        ['profile_id', this.cachedMeshAuth.profileId],
-        ['student_id', this.cachedMeshAuth.studentId],
-      ];
-      const schoolPairs: Array<[string, string]> = [
-        ['auth_token', this.cachedMeshAuth.token],
-        ['profile_id', this.cachedMeshAuth.profileId],
-        ['student_id', this.cachedMeshAuth.studentId],
-      ];
-      for (const [name, val] of uchebnikPairs) {
-        if (val) {
-          await this.setCookieIfChanged(ses, 'https://uchebnik.mos.ru', name, val);
-        }
-      }
-      for (const [name, val] of schoolPairs) {
-        if (val) {
-          await this.setCookieIfChanged(ses, 'https://school.mos.ru', name, val);
-        }
-      }
-    } finally {
-      this.syncingMeshCookies = false;
+      // ignore cookie cleanup errors
     }
   }
 
   private scheduleAutoMeshSync(url: string): void {
-    if (!isMeshHost(url)) return;
-    void this.syncMeshAuthToSession();
-    if (!this.onMeshPageSettled) return;
+    if (!this.onMeshPageSettled || !isMeshHost(url)) return;
     if (this.meshSyncDebounce) {
       clearTimeout(this.meshSyncDebounce);
     }
@@ -292,61 +218,7 @@ export class BrowserManager {
         const allowed = new Set(['clipboard-read', 'fullscreen']);
         callback(allowed.has(permission));
       });
-      ses.webRequest.onBeforeSendHeaders(
-        {
-          urls: [
-            'https://uchebnik.mos.ru/cms/*',
-            'https://uchebnik.mos.ru/api/*',
-            'https://uchebnik.mos.ru/lrs-dhw/*',
-            'https://school.mos.ru/api/*',
-            'https://dnevnik.mos.ru/ej/*',
-            'https://dnevnik.mos.ru/api/*',
-          ],
-        },
-        (details, callback) => {
-          const requestHeaders = applyMeshAuthHeaders(
-            details.url,
-            details.method,
-            details.requestHeaders,
-            this.cachedMeshAuth
-          );
-          callback({ requestHeaders });
-        }
-      );
-      ses.cookies.on('changed', (_event, cookie, _cause, removed) => {
-        if (this.syncingMeshCookies) return;
-        const dom = (cookie.domain ?? '').replace(/^\./, '').toLowerCase();
-        if (dom !== 'mos.ru' && !dom.endsWith('.mos.ru')) return;
-        if (
-          cookie.name !== 'aupd_token' &&
-          cookie.name !== 'auth_token' &&
-          cookie.name !== 'aupd_current_role'
-        ) {
-          return;
-        }
-        if (
-          !removed &&
-          cookie.name !== 'aupd_current_role' &&
-          cookie.value === this.cachedMeshAuth.token
-        ) {
-          return;
-        }
-        if (
-          !removed &&
-          cookie.name === 'aupd_current_role' &&
-          cookie.value === this.cachedMeshAuth.roleCookie
-        ) {
-          return;
-        }
-        if (this.cookieSyncDebounce) {
-          clearTimeout(this.cookieSyncDebounce);
-        }
-        this.cookieSyncDebounce = setTimeout(() => {
-          this.cookieSyncDebounce = null;
-          void this.syncMeshAuthToSession();
-        }, 150);
-      });
-      void this.syncMeshAuthToSession();
+      void this.cleanupLegacyMirroredCookies(ses);
     }
 
     if (this.tabs.size === 0) {
@@ -365,10 +237,6 @@ export class BrowserManager {
     if (this.meshSyncDebounce) {
       clearTimeout(this.meshSyncDebounce);
       this.meshSyncDebounce = null;
-    }
-    if (this.cookieSyncDebounce) {
-      clearTimeout(this.cookieSyncDebounce);
-      this.cookieSyncDebounce = null;
     }
     this.unmountCurrentView();
     for (const tab of this.tabs.values()) {
@@ -1083,11 +951,6 @@ export class BrowserManager {
       try {
         const apiRes = await fetchFullMeshSnapshot(ses, previous);
         if (apiRes.snapshot) {
-          await this.syncMeshAuthToSession({
-            profileId: apiRes.snapshot.profileId,
-            profileRole: apiRes.snapshot.profileRole,
-            studentId: apiRes.snapshot.studentId,
-          });
           return apiRes.snapshot;
         }
       } catch {
@@ -1110,11 +973,6 @@ export class BrowserManager {
       try {
         const apiRes = await fetchFullMeshSnapshot(ses, previous);
         if (apiRes.snapshot) {
-          await this.syncMeshAuthToSession({
-            profileId: apiRes.snapshot.profileId,
-            profileRole: apiRes.snapshot.profileRole,
-            studentId: apiRes.snapshot.studentId,
-          });
           return apiRes.snapshot;
         }
       } catch {
@@ -1145,8 +1003,6 @@ export class BrowserManager {
     },
     profileMeta?: { profileId?: string | null; profileRole?: string | null; studentId?: string | null }
   ): Promise<{ ok: boolean; url?: string; error?: string }> {
-    await this.syncMeshAuthToSession(profileMeta);
-
     const hwEid = (params.homeworkEntryId ?? '').trim();
     const matUuid = (params.materialUuid ?? '').trim();
     const rawFallback = (params.fallbackUrl ?? '').trim();
@@ -1180,11 +1036,47 @@ export class BrowserManager {
           }
         }
 
-        const waitStart = Date.now();
-        while (tab.view.webContents.isLoading() && Date.now() - waitStart < 4000) {
-          await new Promise((r) => setTimeout(r, 150));
+        const deadline = Date.now() + 16_000;
+        let stableNonHopSince = 0;
+        let stableErrorHopSince = 0;
+
+        while (Date.now() < deadline) {
+          const wc = tab.view.webContents;
+          if (wc.isDestroyed()) break;
+          const loading = wc.isLoading();
+          const curUrl = wc.getURL() || '';
+          const onIntermediateHop = isMeshIntermediateLaunchUrl(curUrl);
+
+          if (loading) {
+            stableNonHopSince = 0;
+            stableErrorHopSince = 0;
+          } else if (!onIntermediateHop && curUrl && curUrl !== 'about:blank') {
+            if (!stableNonHopSince) stableNonHopSince = Date.now();
+            if (Date.now() - stableNonHopSince >= 800) {
+              break;
+            }
+          } else {
+            stableNonHopSince = 0;
+            if (!stableErrorHopSince) stableErrorHopSince = Date.now();
+            // If stuck non-loading on an intermediate hop for >2.5s, check for terminal error text
+            if (Date.now() - stableErrorHopSince >= 2500) {
+              const snippet = (await wc
+                .executeJavaScript(`(document.body?.innerText || '').trim().slice(0, 350)`, true)
+                .catch(() => '')) as string;
+              if (
+                /^unauthorized$/i.test(snippet) ||
+                /authentication_error|"status"\s*:\s*401|данный материал недоступен|ссылка.*недействит/i.test(snippet)
+              ) {
+                break;
+              }
+            }
+          }
+          await new Promise((r) => setTimeout(r, 250));
         }
-        await new Promise((r) => setTimeout(r, 700));
+
+        if (tab.view.webContents.isDestroyed()) {
+          return { ok: false, error: 'Вкладка запуска ЦДЗ была закрыта.' };
+        }
 
         tab.url = tab.view.webContents.getURL();
         tab.title = tab.view.webContents.getTitle() || tab.url;
@@ -1196,14 +1088,14 @@ export class BrowserManager {
         const landedOnError =
           isBlockedRawApiUrl(tab.url) ||
           /^unauthorized$/i.test(bodyCheck) ||
-          /authentication_error|"status"\s*:\s*401|ссылка.*недействит/i.test(bodyCheck);
+          /authentication_error|"status"\s*:\s*401|данный материал недоступен|ссылка.*недействит/i.test(bodyCheck);
 
         if (landedOnError) {
           await this.navigate(`${MESH_HOME_URL}/diary/homeworks`);
           return {
             ok: false,
             error:
-              'Прямая ссылка запуска ЦДЗ вернула 401/unauthorized или /cms/. Открыт раздел «Задания» в дневнике МЭШ — нажмите «Перейти» на карточке задания.',
+              'Прямая ссылка запуска ЦДЗ вернула ошибку доступа или /cms/. Открыт раздел «Задания» в дневнике МЭШ — нажмите «Перейти» на карточке задания.',
           };
         }
         return { ok: true, url: tab.url };

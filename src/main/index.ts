@@ -38,12 +38,6 @@ async function bootstrap(): Promise<void> {
   const secrets = new SecretsService(userDataDir, electronSafeStorageBackend);
   const client = new PlusVibeClient();
   const browser = new BrowserManager();
-  const initialSnapshot = db.getMeshSnapshot();
-  browser.seedMeshProfileMeta({
-    profileId: initialSnapshot.profileId,
-    profileRole: initialSnapshot.profileRole,
-    studentId: initialSnapshot.studentId,
-  });
 
   const windows = new WindowManager({
     getSettings: () => db.getSettings(),

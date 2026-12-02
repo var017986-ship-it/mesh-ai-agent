@@ -140,15 +140,36 @@ export function isCdzMaterial(opts: {
   return false;
 }
 
+function extractUrlPathname(url: string): string {
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  try {
+    return new URL(trimmed).pathname.toLowerCase();
+  } catch {
+    return trimmed.split(/[?#]/)[0].toLowerCase();
+  }
+}
+
 export function isBlockedRawApiUrl(url: string): boolean {
-  const lower = url.toLowerCase();
-  if (!lower) return false;
-  if (lower.includes('/api/launcher/')) return false;
-  if (/\/cms\/materials\/[^/?#]+\/launch(\/|\?|$)/i.test(lower)) return false;
+  const pathname = extractUrlPathname(url);
+  if (!pathname) return false;
+  if (pathname.includes('/api/launcher/')) return false;
+  if (/\/cms\/materials\/[^/?#]+\/launch(\/|$)/i.test(pathname)) return false;
   return (
-    /\/cms\//i.test(lower) ||
-    /\/api\/(ej|family|mes)\//i.test(lower) ||
-    /\.json(\?|$)/i.test(lower)
+    /\/cms\//i.test(pathname) ||
+    /\/api\/(ej|family|mes)\//i.test(pathname) ||
+    /\.json$/i.test(pathname)
+  );
+}
+
+export function isMeshIntermediateLaunchUrl(url: string): boolean {
+  const pathname = extractUrlPathname(url);
+  if (!pathname) return false;
+  return (
+    /\/api\/launcher\/v\d+\/(launch|url)(\/|$)/i.test(pathname) ||
+    /\/launcher\/(api\/v\d+\/(launch|url)|authenticate)(\/|$)/i.test(pathname) ||
+    /\/v\d+\/oauth\/authorize(\/|$)/i.test(pathname) ||
+    /\/cms\/materials\/[^/?#]+\/launch(\/|$)/i.test(pathname)
   );
 }
 
@@ -725,58 +746,6 @@ export interface MeshCookieAuth {
   roleId: string;
   profileId: string;
   studentId: string;
-}
-
-export interface MeshHeaderAuthState {
-  token: string;
-  roleId: string;
-  profileId: string;
-  profileType: string;
-}
-
-const MESH_HEADER_HOSTS = new Set(['uchebnik.mos.ru', 'school.mos.ru', 'dnevnik.mos.ru']);
-const MESH_HEADER_PATH_RE = /^\/(cms|api|lrs-dhw|ej)(\/|$)/i;
-
-export function applyMeshAuthHeaders(
-  url: string,
-  method: string,
-  headers: Record<string, string>,
-  auth: MeshHeaderAuthState
-): Record<string, string> {
-  if (!auth.token || method.toUpperCase() === 'OPTIONS') {
-    return headers;
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return headers;
-  }
-  if (parsed.protocol !== 'https:') return headers;
-  if (!MESH_HEADER_HOSTS.has(parsed.hostname.toLowerCase())) return headers;
-  if (!MESH_HEADER_PATH_RE.test(parsed.pathname)) return headers;
-
-  const next: Record<string, string> = { ...headers };
-  const hasHeader = (name: string): boolean => {
-    const target = name.toLowerCase();
-    return Object.keys(next).some((k) => k.toLowerCase() === target);
-  };
-  const setIfMissing = (name: string, value: string): void => {
-    if (value && !hasHeader(name)) {
-      next[name] = value;
-    }
-  };
-
-  setIfMissing('Authorization', `Bearer ${auth.token}`);
-  setIfMissing('Auth-Token', auth.token);
-  if (auth.roleId) {
-    setIfMissing('X-Mes-RoleId', auth.roleId);
-  }
-  if (!parsed.pathname.toLowerCase().includes('/additional_materials')) {
-    if (auth.profileId) setIfMissing('Profile-Id', auth.profileId);
-    if (auth.profileType) setIfMissing('Profile-Type', auth.profileType);
-  }
-  return next;
 }
 
 export async function readMeshSessionAuth(ses: Session): Promise<MeshCookieAuth> {
