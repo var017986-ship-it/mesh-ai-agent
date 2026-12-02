@@ -636,21 +636,32 @@ textarea:focus-visible {
   padding: 8px 10px;
   background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-subtle);
+  min-width: 0;
+  overflow: hidden;
+}
+
+.browser-toolbar.compact {
+  gap: 4px;
+  padding: 6px 8px;
 }
 
 .browser-url-form {
   flex: 1;
+  min-width: 80px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 10px;
+  gap: 6px;
+  padding: 5px 8px;
   border-radius: 8px;
   background: var(--bg-input);
   border: 1px solid var(--border-subtle);
+  overflow: hidden;
 }
 
 .browser-url-input {
   flex: 1;
+  min-width: 0;
+  width: 100%;
   border: none;
   background: transparent;
   color: var(--text-primary);
@@ -677,11 +688,12 @@ textarea:focus-visible {
 .browser-bookmarks-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 5px 8px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
-  overflow-x: auto;
+  overflow: hidden;
 }
 
 .browser-bookmark-pill {
@@ -744,6 +756,61 @@ textarea:focus-visible {
 
 .spin {
   animation: spin 1s linear infinite;
+}
+
+/* Chat Markdown Formatting */
+.msg-md-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.msg-md-line {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg-md-heading {
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-top: 4px;
+  margin-bottom: 2px;
+}
+
+.msg-md-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding-left: 4px;
+}
+
+.msg-inline-code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.7);
+  border: 1px solid var(--border-subtle);
+  color: #93c5fd;
+}
+
+.msg-pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #0b0e14;
+  border: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.msg-link {
+  color: #60a5fa;
+  text-decoration: underline;
+  word-break: break-all;
 }
 
 /* Command Input Bar (OpenCode-style composer) */

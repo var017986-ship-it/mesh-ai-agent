@@ -794,7 +794,10 @@ export class BrowserManager {
   ): Promise<{ ok: boolean; url?: string; error?: string }> {
     const hwEid = (params.homeworkEntryId ?? '').trim();
     const matUuid = (params.materialUuid ?? '').trim();
-    const fallbackUrl = (params.fallbackUrl ?? '').trim();
+    const rawFallback = (params.fallbackUrl ?? '').trim();
+    const fallbackUrl = /\/cms\/(materials|api|v\d)/i.test(rawFallback)
+      ? `${MESH_HOME_URL}/diary/homeworks`
+      : rawFallback;
 
     if (hwEid && matUuid && (!fallbackUrl || !fallbackUrl.includes('/exam/challenge/'))) {
       const ses = session.fromPartition(MESH_PARTITION);
@@ -807,8 +810,30 @@ export class BrowserManager {
         studentId: profileMeta?.studentId ?? undefined,
       });
       if (resolved.ok && resolved.url) {
-        await this.navigate(resolved.url);
-        return resolved;
+        const tab = this.getActiveTab();
+        tab.errorText = null;
+        try {
+          await tab.view.webContents.loadURL(resolved.url, { httpReferrer: `${MESH_HOME_URL}/` });
+          await new Promise((r) => setTimeout(r, 1200));
+          tab.url = tab.view.webContents.getURL();
+          tab.title = tab.view.webContents.getTitle() || tab.url;
+          this.emitTabs();
+
+          const bodyCheck = (await tab.view.webContents
+            .executeJavaScript(`(document.body?.innerText || '').trim().slice(0, 300)`, true)
+            .catch(() => '')) as string;
+          if (/^unauthorized$/i.test(bodyCheck) || /authentication_error|"status"\s*:\s*401|ссылка.*недействит/i.test(bodyCheck)) {
+            await this.navigate(`${MESH_HOME_URL}/diary/homeworks`);
+            return {
+              ok: false,
+              error: 'Прямая ссылка запуска ЦДЗ вернула 401/unauthorized. Открыт раздел «Задания» в дневнике МЭШ — откройте ЦДЗ оттуда.',
+            };
+          }
+          return { ok: true, url: tab.url };
+        } catch {
+          await this.navigate(resolved.url);
+          return resolved;
+        }
       }
       if (!fallbackUrl) {
         return resolved;

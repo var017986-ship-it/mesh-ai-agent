@@ -19,6 +19,7 @@ interface MeshViewsProps {
   onSyncNow: () => void;
   onOpenBrowserUrl: (url: string) => void;
   onLaunchTask: (task: MeshTaskItem) => void;
+  onSolveTask: (task: MeshTaskItem) => void;
   onAskAgent: (command: string) => void;
 }
 
@@ -52,6 +53,7 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
   onSyncNow,
   onOpenBrowserUrl,
   onLaunchTask,
+  onSolveTask,
   onAskAgent,
 }) => {
   const todayIso = moscowDateIso(0);
@@ -226,6 +228,56 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
               </button>
             </div>
           </div>
+
+          {mesh.tasks.some((t) => t.isCdz && t.status !== 'completed') && (
+            <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ fontWeight: 600 }}>Актуальные ЦДЗ — запуск и авто-решение в 1 клик</div>
+                <span className="badge badge-blue">
+                  {mesh.tasks.filter((t) => t.isCdz && t.status !== 'completed').length} ЦДЗ
+                </span>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {mesh.tasks
+                  .filter((t) => t.isCdz && t.status !== 'completed')
+                  .slice(0, 6)
+                  .map((task) => (
+                    <div
+                      key={task.id}
+                      className="card-elevated"
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <div style={{ minWidth: 200, flex: 1 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span style={{ fontWeight: 600 }}>{task.subject}</span>
+                          <span className="badge badge-blue">ЦДЗ</span>
+                          <span className="badge">{task.dueDate}</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 3 }}>
+                          {task.title}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button type="button" className="btn" onClick={() => onLaunchTask(task)}>
+                          <ExternalLink size={13} />
+                          <span>Открыть</span>
+                        </button>
+                        <button type="button" className="btn btn-primary" onClick={() => onSolveTask(task)}>
+                          <Sparkles size={13} />
+                          <span>Решить</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
         </>
       )}
 
@@ -460,14 +512,15 @@ export const MeshViews: React.FC<MeshViewsProps> = ({
                     <button
                       type="button"
                       className="btn btn-primary"
-                      onClick={() =>
-                        onAskAgent(
-                          `Разбери задание «${task.title}» по предмету ${task.subject}. Условие: ${task.description || task.title}`
-                        )
+                      onClick={() => onSolveTask(task)}
+                      title={
+                        task.isCdz
+                          ? 'Открыть ЦДЗ через токен МЭШ и автоматически решить с ИИ'
+                          : 'Разобрать и решить задание с ИИ'
                       }
                     >
                       <Sparkles size={13} />
-                      <span>Разобрать с ИИ</span>
+                      <span>{task.isCdz ? 'Решить' : 'Разобрать с ИИ'}</span>
                     </button>
                   </div>
                 </div>

@@ -170,6 +170,9 @@ export const ActivityPanel: React.FC<ActivityPanelProps> = ({
               alt="Скриншот страницы браузера"
               style={{
                 width: '100%',
+                maxHeight: 168,
+                objectFit: 'contain',
+                background: '#0b0e14',
                 borderRadius: 8,
                 border: '1px solid var(--border-strong)',
                 cursor: 'pointer',

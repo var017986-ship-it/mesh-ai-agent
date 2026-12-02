@@ -522,7 +522,13 @@ export class AgentOrchestrator {
               payload.schedule = snapshot.schedule.slice(0, 60);
             }
             if (scope === 'all' || scope === 'tasks') {
-              payload.tasks = snapshot.tasks.slice(0, 60);
+              payload.tasks = snapshot.tasks.slice(0, 60).map((t) => ({
+                ...t,
+                sourceUrl: /\/cms\/(materials|api|v\d)/i.test(t.sourceUrl)
+                  ? 'https://school.mos.ru/diary/homeworks'
+                  : t.sourceUrl,
+                canDirectLaunch: Boolean(t.homeworkEntryId && t.materialUuid),
+              }));
             }
             if (scope === 'all' || scope === 'grades') {
               payload.grades = snapshot.grades.slice(0, 80);
@@ -547,34 +553,54 @@ export class AgentOrchestrator {
           }
 
           if (toolName === 'invoke_browser_subagent') {
-            const goal = typeof parsedArgs.goal === 'string' && parsedArgs.goal.trim() ? parsedArgs.goal.trim() : text;
-            let startUrl = typeof parsedArgs.startUrl === 'string' && parsedArgs.startUrl.trim() ? parsedArgs.startUrl.trim() : undefined;
-            const launchTaskId = typeof parsedArgs.launchTaskId === 'string' && parsedArgs.launchTaskId.trim() ? parsedArgs.launchTaskId.trim() : undefined;
+            let goal = typeof parsedArgs.goal === 'string' && parsedArgs.goal.trim() ? parsedArgs.goal.trim() : text;
+            let startUrl =
+              typeof parsedArgs.startUrl === 'string' && parsedArgs.startUrl.trim()
+                ? parsedArgs.startUrl.trim()
+                : undefined;
+            const launchTaskId =
+              typeof parsedArgs.launchTaskId === 'string' && parsedArgs.launchTaskId.trim()
+                ? parsedArgs.launchTaskId.trim()
+                : undefined;
 
-            if (launchTaskId) {
-              const snapshot = this.db.getMeshSnapshot();
-              const matchedTask = snapshot.tasks.find((t) => t.id === launchTaskId);
-              if (matchedTask) {
-                this.emitState({
-                  currentStepText: `Получаю ссылку запуска ЦДЗ: ${matchedTask.subject}...`,
-                });
-                const launchRes = await this.browser.launchMaterial(
-                  {
-                    homeworkEntryId: matchedTask.homeworkEntryId,
-                    materialUuid: matchedTask.materialUuid,
-                    selectedMode: matchedTask.selectedMode,
-                    fallbackUrl: matchedTask.sourceUrl,
-                  },
-                  {
-                    profileId: snapshot.profileId,
-                    profileRole: snapshot.profileRole,
-                    studentId: snapshot.studentId,
-                  }
-                );
-                if (launchRes.ok && launchRes.url && !startUrl) {
-                  startUrl = launchRes.url;
+            const snapshot = this.db.getMeshSnapshot();
+            let matchedTask = launchTaskId ? snapshot.tasks.find((t) => t.id === launchTaskId) : undefined;
+            if (!matchedTask && startUrl && /\/cms\/(materials|api|v\d)/i.test(startUrl)) {
+              matchedTask = snapshot.tasks.find(
+                (t) =>
+                  t.sourceUrl === startUrl ||
+                  (t.materialUuid && startUrl!.toLowerCase().includes(t.materialUuid.toLowerCase()))
+              );
+            }
+
+            if (matchedTask) {
+              this.emitState({
+                currentStepText: `Получаю ссылку запуска ЦДЗ: ${matchedTask.subject}...`,
+              });
+              const launchRes = await this.browser.launchMaterial(
+                {
+                  homeworkEntryId: matchedTask.homeworkEntryId,
+                  materialUuid: matchedTask.materialUuid,
+                  selectedMode: matchedTask.selectedMode,
+                  fallbackUrl: matchedTask.sourceUrl,
+                },
+                {
+                  profileId: snapshot.profileId,
+                  profileRole: snapshot.profileRole,
+                  studentId: snapshot.studentId,
                 }
+              );
+              // launchMaterial already navigated either to the signed ЦДЗ URL or fell back to diary/homeworks
+              startUrl = undefined;
+              if (launchRes.ok) {
+                await new Promise((r) => setTimeout(r, 1200));
+              } else {
+                goal = `${goal}\nПримечание хоста: прямой запуск ЦДЗ через API не прошёл (${launchRes.error ?? 'ошибка'}), открыта страница дневника Задания (https://school.mos.ru/diary/homeworks). Найди задание «${matchedTask.title}» (${matchedTask.subject}, ${matchedTask.dueDate}), нажми кнопку прохождения/запуска и реши тест.`;
               }
+            }
+
+            if (startUrl && /\/cms\/(materials|api|v\d)/i.test(startUrl)) {
+              startUrl = 'https://school.mos.ru/diary/homeworks';
             }
 
             this.emitState({

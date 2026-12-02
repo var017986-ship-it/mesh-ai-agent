@@ -38,12 +38,12 @@ interface BrowserWorkspaceProps {
   onCloseSplit?: () => void;
 }
 
-const BOOKMARKS: Array<{ label: string; url: string; icon: React.ReactNode }> = [
-  { label: 'Дневник', url: 'https://school.mos.ru/diary/schedules/day', icon: <LayoutDashboard size={12} /> },
-  { label: 'Расписание недели', url: 'https://school.mos.ru/diary/schedules/week', icon: <Calendar size={12} /> },
-  { label: 'Задания и ЦДЗ', url: 'https://school.mos.ru/diary/homeworks', icon: <CheckSquare size={12} /> },
-  { label: 'Оценки', url: 'https://school.mos.ru/diary/marks', icon: <GraduationCap size={12} /> },
-  { label: 'Библиотека МЭШ', url: 'https://uchebnik.mos.ru', icon: <BookOpen size={12} /> },
+const BOOKMARKS: Array<{ label: string; compactLabel: string; url: string; icon: React.ReactNode }> = [
+  { label: 'Дневник', compactLabel: 'Дневник', url: 'https://school.mos.ru/diary/schedules/day', icon: <LayoutDashboard size={12} /> },
+  { label: 'Расписание недели', compactLabel: 'Неделя', url: 'https://school.mos.ru/diary/schedules/week', icon: <Calendar size={12} /> },
+  { label: 'Задания и ЦДЗ', compactLabel: 'ЦДЗ', url: 'https://school.mos.ru/diary/homeworks', icon: <CheckSquare size={12} /> },
+  { label: 'Оценки', compactLabel: 'Оценки', url: 'https://school.mos.ru/diary/marks', icon: <GraduationCap size={12} /> },
+  { label: 'Библиотека МЭШ', compactLabel: 'Библиотека', url: 'https://uchebnik.mos.ru', icon: <BookOpen size={12} /> },
 ];
 
 export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
@@ -215,28 +215,31 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
       </div>
 
       {/* Main Toolbar */}
-      <div className="browser-toolbar">
+      <div className={`browser-toolbar ${compact ? 'compact' : ''}`}>
         <button
           type="button"
           className="icon-btn"
+          style={{ flexShrink: 0, width: compact ? 28 : 32, height: compact ? 28 : 32 }}
           disabled={!activeTab?.canGoBack}
           title="Назад (Alt+Left)"
           onClick={() => void window.meshApi.browserBack()}
         >
-          <ArrowLeft size={15} />
+          <ArrowLeft size={14} />
         </button>
         <button
           type="button"
           className="icon-btn"
+          style={{ flexShrink: 0, width: compact ? 28 : 32, height: compact ? 28 : 32 }}
           disabled={!activeTab?.canGoForward}
           title="Вперёд (Alt+Right)"
           onClick={() => void window.meshApi.browserForward()}
         >
-          <ArrowRight size={15} />
+          <ArrowRight size={14} />
         </button>
         <button
           type="button"
           className="icon-btn"
+          style={{ flexShrink: 0, width: compact ? 28 : 32, height: compact ? 28 : 32 }}
           title="Обновить страницу (Ctrl+R)"
           onClick={() => void window.meshApi.browserReload()}
         >
@@ -244,9 +247,9 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
         </button>
 
         <form className="browser-url-form" onSubmit={(e) => void handleNavigate(e)}>
-          <Lock size={13} color={activeTab?.isMesh ? '#10b981' : '#68738a'} />
-          {activeTab?.isMesh && (
-            <span className="badge badge-green" style={{ padding: '1px 6px', fontSize: 10 }}>
+          <Lock size={13} color={activeTab?.isMesh ? '#10b981' : '#68738a'} style={{ flexShrink: 0 }} />
+          {!compact && activeTab?.isMesh && (
+            <span className="badge badge-green" style={{ padding: '1px 6px', fontSize: 10, flexShrink: 0 }}>
               МЭШ
             </span>
           )}
@@ -299,6 +302,7 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
         <button
           type="button"
           className={`icon-btn ${findOpen ? 'active' : ''}`}
+          style={{ flexShrink: 0, width: compact ? 28 : 32, height: compact ? 28 : 32 }}
           title="Поиск на странице (Ctrl+F)"
           onClick={() => {
             if (findOpen) {
@@ -317,6 +321,7 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
           <button
             type="button"
             className="icon-btn"
+            style={{ flexShrink: 0 }}
             title="Открыть текущую страницу в обычном браузере"
             onClick={() => void window.meshApi.openExternalUrl(activeTab?.url)}
           >
@@ -327,18 +332,24 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
         <button
           type="button"
           className="btn btn-primary"
+          style={{
+            flexShrink: 0,
+            padding: compact ? '5px 8px' : undefined,
+            fontSize: compact ? 12 : undefined,
+          }}
           disabled={syncingMesh}
           onClick={onSyncMesh}
           title="Загрузить расписание, оценки и ЦДЗ из МЭШ через текущую сессию"
         >
           <RefreshCw size={13} className={syncingMesh ? 'spin' : ''} />
-          <span>{syncingMesh ? 'Загружаю...' : compact ? 'МЭШ' : 'Синхронизировать МЭШ'}</span>
+          <span>{syncingMesh ? '...' : compact ? 'МЭШ' : 'Синхронизировать МЭШ'}</span>
         </button>
 
         {onCloseSplit && (
           <button
             type="button"
             className="icon-btn"
+            style={{ flexShrink: 0, width: 28, height: 28 }}
             title="Закрыть боковую панель браузера"
             aria-label="Закрыть боковую панель браузера"
             onClick={onCloseSplit}
@@ -358,7 +369,7 @@ export const BrowserWorkspace: React.FC<BrowserWorkspaceProps> = ({
             onClick={() => void window.meshApi.navigateBrowser(bm.url)}
           >
             {bm.icon}
-            <span>{bm.label}</span>
+            <span>{compact ? bm.compactLabel : bm.label}</span>
           </button>
         ))}
       </div>

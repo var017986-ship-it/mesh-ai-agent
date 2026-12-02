@@ -1,14 +1,132 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
+  Check,
   Clock,
+  Copy,
   Globe,
   ShieldAlert,
   Sparkles,
   User,
 } from 'lucide-react';
 import type { AgentRunState, ChatMessage, ChatThread } from '../../../shared/types';
+
+function renderInlineMarkdown(
+  line: string,
+  onOpenLink: (url: string) => void
+): React.ReactNode[] {
+  const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\)|https?:\/\/[^\s<>"')]+)/g;
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = tokenRegex.exec(line)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(line.slice(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      nodes.push(<strong key={`b_${key++}`}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      nodes.push(
+        <code key={`c_${key++}`} className="msg-inline-code">
+          {token.slice(1, -1)}
+        </code>
+      );
+    } else if (token.startsWith('[')) {
+      const m = /^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(token);
+      if (m) {
+        const [, label, href] = m;
+        nodes.push(
+          <a
+            key={`a_${key++}`}
+            href={href}
+            className="msg-link"
+            onClick={(e) => {
+              e.preventDefault();
+              onOpenLink(href);
+            }}
+          >
+            {label}
+          </a>
+        );
+      } else {
+        nodes.push(token);
+      }
+    } else {
+      nodes.push(
+        <a
+          key={`u_${key++}`}
+          href={token}
+          className="msg-link"
+          onClick={(e) => {
+            e.preventDefault();
+            onOpenLink(token);
+          }}
+        >
+          {token}
+        </a>
+      );
+    }
+    lastIdx = tokenRegex.lastIndex;
+  }
+
+  if (lastIdx < line.length) {
+    nodes.push(line.slice(lastIdx));
+  }
+  return nodes;
+}
+
+function renderMarkdownContent(
+  raw: string,
+  onOpenLink: (url: string) => void
+): React.ReactNode {
+  const parts = raw.split(/(```[\s\S]*?```)/g);
+  return parts.map((part, pIdx) => {
+    if (part.startsWith('```') && part.endsWith('```')) {
+      const inner = part.slice(3, -3).replace(/^[a-z0-9_-]+\n/i, '');
+      return (
+        <pre key={`pre_${pIdx}`} className="msg-pre">
+          <code>{inner}</code>
+        </pre>
+      );
+    }
+
+    const lines = part.split('\n');
+    return (
+      <div key={`blk_${pIdx}`} className="msg-md-block">
+        {lines.map((line, lIdx) => {
+          const trimmed = line.trim();
+          if (!trimmed) {
+            return <div key={`sp_${lIdx}`} style={{ height: 6 }} />;
+          }
+          if (/^#{1,4}\s+/.test(trimmed)) {
+            return (
+              <div key={`h_${lIdx}`} className="msg-md-heading">
+                {renderInlineMarkdown(trimmed.replace(/^#{1,4}\s+/, ''), onOpenLink)}
+              </div>
+            );
+          }
+          if (/^[-*•]\s+/.test(trimmed)) {
+            return (
+              <div key={`li_${lIdx}`} className="msg-md-list-item">
+                <span>•</span>
+                <div>{renderInlineMarkdown(trimmed.replace(/^[-*•]\s+/, ''), onOpenLink)}</div>
+              </div>
+            );
+          }
+          return (
+            <div key={`p_${lIdx}`} className="msg-md-line">
+              {renderInlineMarkdown(line, onOpenLink)}
+            </div>
+          );
+        })}
+      </div>
+    );
+  });
+}
 
 interface ChatWorkspaceProps {
   chat: ChatThread | null;
@@ -37,6 +155,22 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
   onOpenAutomations,
 }) => {
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+
+  const handleOpenChatUrl = (url: string) => {
+    void window.meshApi.navigateBrowser(url);
+    onOpenBrowser();
+  };
+
+  const handleCopyMessage = async (msgId: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      setTimeout(() => setCopiedMsgId((prev) => (prev === msgId ? null : prev)), 1400);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -123,10 +257,25 @@ export const ChatWorkspace: React.FC<ChatWorkspaceProps> = ({
                     minute: '2-digit',
                   })}
                 </span>
+                {!isUser && liveContent.trim().length > 0 && (
+                  <button
+                    type="button"
+                    className="chat-item-mini-btn"
+                    style={{ width: 20, height: 20, marginLeft: 2 }}
+                    title="Копировать ответ"
+                    onClick={() => void handleCopyMessage(msg.id, liveContent)}
+                  >
+                    {copiedMsgId === msg.id ? <Check size={11} color="#10b981" /> : <Copy size={11} />}
+                  </button>
+                )}
               </div>
 
               <div className="msg-bubble">
-                {liveContent || (agentState.status === 'running' || agentState.status === 'planning' ? 'Думаю и выполняю действия...' : '')}
+                {liveContent
+                  ? renderMarkdownContent(liveContent, handleOpenChatUrl)
+                  : agentState.status === 'running' || agentState.status === 'planning'
+                    ? 'Думаю и выполняю действия...'
+                    : ''}
               </div>
 
               {/* Attachments: automation cards, policy blocks, waiting-user handoff, screenshots */}

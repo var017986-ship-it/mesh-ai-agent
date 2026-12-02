@@ -44,6 +44,9 @@ export function isAllowedBrowserUrl(rawUrl: string): { ok: boolean; normalized?:
   if (!trimmed) {
     return { ok: false, reason: 'Пустой URL' };
   }
+  if (/\[REDACTED|%5BREDACTED/i.test(trimmed)) {
+    return { ok: false, reason: 'URL содержит скрытый токен/параметр ([REDACTED]) и не может быть открыт напрямую' };
+  }
   const lower = trimmed.toLowerCase();
   if (
     lower.startsWith('javascript:') ||
@@ -87,6 +90,7 @@ export function resolveOmniboxInput(rawInput: string): { ok: boolean; normalized
   }
   const lower = trimmed.toLowerCase();
   if (
+    /\[REDACTED|%5BREDACTED/i.test(trimmed) ||
     lower.startsWith('javascript:') ||
     lower.startsWith('vbscript:') ||
     lower.startsWith('file:') ||

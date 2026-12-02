@@ -137,6 +137,17 @@ export function isCdzMaterial(opts: {
   return false;
 }
 
+export function isBlockedRawApiUrl(url: string): boolean {
+  const lower = url.toLowerCase();
+  if (!lower) return false;
+  if (lower.includes('/api/launcher/')) return false;
+  return (
+    /\/cms\/(materials|api|v\d|player|test)/i.test(lower) ||
+    /\/api\/(ej|family|mes)\//i.test(lower) ||
+    /\.json(\?|$)/i.test(lower)
+  );
+}
+
 function collectUrls(obj: unknown): string[] {
   const out: string[] = [];
   if (typeof obj === 'string') {
@@ -390,10 +401,11 @@ export function parseHomeworksPayload(rawJson: unknown, fallbackDate = formatMos
       const actionName = String(mat.action_name ?? '').trim();
       const materialUuid = String(mat.uuid ?? '').trim();
       const urls = collectUrls(mat);
-      const firstUrl = urls[0] ?? '';
+      const safeBrowserUrls = urls.filter((u) => !isBlockedRawApiUrl(u));
+      const firstUrl = safeBrowserUrls[0] ?? '';
 
       const cdz = isCdzMaterial({
-        url: firstUrl,
+        url: firstUrl || urls[0] || '',
         title,
         materialType,
         selectedMode,
@@ -555,9 +567,17 @@ export function extractLaunchUrlFromResponse(
   locationHeader: string | null,
   bodyText: string
 ): string {
-  if (status >= 300 && status < 400) {
-    const loc = (locationHeader ?? '').trim();
-    if (loc.startsWith('http://') || loc.startsWith('https://')) {
+  const normalizeFound = (candidate: string): string => {
+    const trimmed = candidate.trim();
+    if (!trimmed) return '';
+    if (/^https?:\/\//i.test(trimmed)) return trimmed;
+    if (trimmed.startsWith('/')) return `${MESH_BASE_URL}${trimmed}`;
+    return '';
+  };
+
+  if (status >= 300 && status < 400 && locationHeader) {
+    const loc = normalizeFound(locationHeader);
+    if (loc && !isBlockedRawApiUrl(loc)) {
       return loc;
     }
   }
@@ -581,27 +601,30 @@ export function extractLaunchUrlFromResponse(
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (typeof parsed === 'string') {
-      const val = parsed.trim();
-      return val.startsWith('http://') || val.startsWith('https://') ? val : '';
+      const val = normalizeFound(parsed);
+      return val && !isBlockedRawApiUrl(val) ? val : '';
     }
     const obj = asRecord(parsed);
     if (obj) {
       for (const k of launchKeys) {
         const v = obj[k];
-        if (typeof v === 'string' && /^https?:\/\//i.test(v.trim())) {
-          return v.trim();
+        if (typeof v === 'string') {
+          const val = normalizeFound(v);
+          if (val && !isBlockedRawApiUrl(val)) return val;
         }
       }
       const nested = obj.data;
-      if (typeof nested === 'string' && /^https?:\/\//i.test(nested.trim())) {
-        return nested.trim();
+      if (typeof nested === 'string') {
+        const val = normalizeFound(nested);
+        if (val && !isBlockedRawApiUrl(val)) return val;
       }
       const nestedObj = asRecord(nested);
       if (nestedObj) {
         for (const k of launchKeys) {
           const v = nestedObj[k];
-          if (typeof v === 'string' && /^https?:\/\//i.test(v.trim())) {
-            return v.trim();
+          if (typeof v === 'string') {
+            const val = normalizeFound(v);
+            if (val && !isBlockedRawApiUrl(val)) return val;
           }
         }
       }
@@ -610,8 +633,8 @@ export function extractLaunchUrlFromResponse(
     // plain text URL below
   }
 
-  const cleaned = raw.replace(/^["']|["']$/g, '').trim();
-  if (/^https?:\/\//i.test(cleaned) && !/\s/.test(cleaned)) {
+  const cleaned = normalizeFound(raw.replace(/^["']|["']$/g, ''));
+  if (cleaned && !/\s/.test(cleaned) && !isBlockedRawApiUrl(cleaned)) {
     return cleaned;
   }
   return '';
@@ -626,11 +649,13 @@ function pickUrlFromEntries(entries: unknown): string {
   const candidates: Array<{ type: string; url: string }> = [];
   for (const item of entries) {
     if (typeof item === 'string' && /^https?:\/\//i.test(item.trim())) {
-      candidates.push({ type: '', url: item.trim() });
+      if (!isBlockedRawApiUrl(item.trim())) {
+        candidates.push({ type: '', url: item.trim() });
+      }
     } else {
       const rec = asRecord(item);
       const u = String(rec?.url ?? rec?.link ?? rec?.href ?? '').trim();
-      if (/^https?:\/\//i.test(u)) {
+      if (/^https?:\/\//i.test(u) && !isBlockedRawApiUrl(u)) {
         candidates.push({
           type: String(rec?.type ?? rec?.url_type ?? '').trim().toLowerCase(),
           url: u,

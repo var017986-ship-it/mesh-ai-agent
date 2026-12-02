@@ -272,16 +272,28 @@ export const App: React.FC = () => {
 
   const handleLaunchTask = async (task: MeshTaskItem) => {
     setActiveView('browser');
+    const safeFallback = /\/cms\/(materials|api|v\d)/i.test(task.sourceUrl)
+      ? 'https://school.mos.ru/diary/homeworks'
+      : task.sourceUrl;
     if (task.homeworkEntryId && task.materialUuid) {
       await window.meshApi.launchMeshMaterial({
         homeworkEntryId: task.homeworkEntryId,
         materialUuid: task.materialUuid,
         selectedMode: task.selectedMode,
-        fallbackUrl: task.sourceUrl,
+        fallbackUrl: safeFallback,
       });
       return;
     }
-    await window.meshApi.navigateBrowser(task.sourceUrl);
+    await window.meshApi.navigateBrowser(safeFallback);
+  };
+
+  const handleSolveTask = async (task: MeshTaskItem) => {
+    setActiveView('chat');
+    setBrowserSplitOpen(true);
+    const solvePrompt = task.isCdz
+      ? `Открой и автоматически реши ЦДЗ (id: ${task.id}) по предмету «${task.subject}»: «${task.title}» (${task.dueDate}). Запусти браузерного субагента с launchTaskId="${task.id}" (без startUrl), открой тест через МЭШ API, разбери все задания и выполни их.`
+      : `Разбери и помоги выполнить задание по предмету «${task.subject}»: «${task.title}». Условие: ${task.description || task.title}`;
+    await dispatchCommand(solvePrompt);
   };
 
   const handleUpdateSettings = async (next: AppSettings) => {
@@ -408,6 +420,7 @@ export const App: React.FC = () => {
                   onSyncNow={() => void handleSyncMesh(activeView)}
                   onOpenBrowserUrl={(url) => void handleOpenBrowserUrl(url)}
                   onLaunchTask={(task) => void handleLaunchTask(task)}
+                  onSolveTask={(task) => void handleSolveTask(task)}
                   onAskAgent={(cmd) => void dispatchCommand(cmd)}
                 />
               )}

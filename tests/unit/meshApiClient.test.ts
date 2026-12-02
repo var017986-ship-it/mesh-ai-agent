@@ -166,5 +166,7 @@ describe('MeshApiClient parsers & omnibox', () => {
 
     expect(resolveOmniboxInput('квадратные уравнения').normalized).toContain('https://ya.ru/search/?text=');
     expect(resolveOmniboxInput('javascript:alert(1)').ok).toBe(false);
+    expect(resolveOmniboxInput('https://uchebnik.mos.ru/launcher/authenticate?code=%5BREDACTED%5D').ok).toBe(false);
+    expect(extractLaunchUrlFromResponse(200, null, 'https://uchebnik.mos.ru/cms/materials/12345')).toBe('');
   });
 });

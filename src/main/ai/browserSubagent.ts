@@ -209,6 +209,25 @@ export function describeBrowserToolCall(call: ReturnType<typeof browserToolCallS
   }
 }
 
+function detectApiErrorHint(inspection: PageInspection): string | undefined {
+  const txt = (inspection.visibleText || '').trim();
+  const isApiErr =
+    /authentication_error|"not authorized"|"status"\s*:\s*401|access denied/i.test(txt) ||
+    (txt.length < 220 && /^unauthorized$/i.test(txt)) ||
+    (/\/(cms|launcher\/authenticate)/i.test(inspection.url) && inspection.elements.length === 0 && /unauthor|401|ошибк|недействит/i.test(txt));
+  if (!isApiErr) return undefined;
+  return 'Страница вернула ошибку авторизации/запуска (401/unauthorized). Не оставайся и не перезагружай этот URL — сразу перейди на https://school.mos.ru/diary/homeworks и открой нужное задание через кнопку «Выполнить» / «Пройти» в дневнике.';
+}
+
+function formatSafePageLocation(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return `${u.origin}${u.pathname}`;
+  } catch {
+    return sanitizeUrlForLog(rawUrl);
+  }
+}
+
 async function executeSingleBrowserTool(
   browser: BrowserManager,
   call: ReturnType<typeof browserToolCallSchema.parse>
@@ -220,9 +239,20 @@ async function executeSingleBrowserTool(
 }> {
   switch (call.tool) {
     case 'navigate': {
+      if (/\/cms\/(materials|api|v\d)/i.test(call.url)) {
+        return {
+          summary: 'Пропущен прямой переход на служебный CMS/API URL (нужен запуск через school.mos.ru)',
+          payload: {
+            ok: false,
+            error:
+              'Прямое открытие uchebnik.mos.ru/cms/... вызывает 401 Not authorized. Откройте https://school.mos.ru/diary/homeworks и нажмите кнопку запуска задания в дневнике.',
+          },
+        };
+      }
       const res = await browser.navigate(call.url);
       await new Promise((r) => setTimeout(r, 800));
       const inspection = await browser.inspectPage();
+      const apiErrorHint = detectApiErrorHint(inspection);
       return {
         summary: res.ok ? `Открыта страница ${inspection.domain}` : res.error ?? 'Ошибка перехода',
         payload: {
@@ -232,6 +262,7 @@ async function executeSingleBrowserTool(
           hasCaptcha: inspection.hasCaptcha,
           hasAuthWall: inspection.hasAuthWall,
           hasSmsOr2FA: inspection.hasSmsOr2FA,
+          apiErrorHint,
           previewText: inspection.visibleText.slice(0, 1400),
         },
         inspection,
@@ -239,6 +270,7 @@ async function executeSingleBrowserTool(
     }
     case 'inspectPage': {
       const inspection = await browser.inspectPage();
+      const apiErrorHint = detectApiErrorHint(inspection);
       return {
         summary: `Прочитана страница ${inspection.domain} (${inspection.elements.length} элементов)`,
         payload: {
@@ -249,6 +281,7 @@ async function executeSingleBrowserTool(
           hasAuthWall: inspection.hasAuthWall,
           hasSmsOr2FA: inspection.hasSmsOr2FA,
           isAssessmentPage: inspection.isAssessmentPage,
+          apiErrorHint,
           visibleText: inspection.visibleText.slice(0, 5000),
           elements: inspection.elements.slice(0, 60).map((e) => ({
             index: e.index,
@@ -405,8 +438,11 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
     '5. Когда задача выполнена (или заблокирована/требует человека), верни чёткий, честный и лаконичный отчёт без выдумок: что именно было открыто, какие действия сделаны и каков итоговый статус.',
   ].join('\n');
 
+  const startApiHint = latestInspection ? detectApiErrorHint(latestInspection) : undefined;
   const startContext = latestInspection?.url
-    ? `\nТекущая открытая вкладка: ${latestInspection.title || 'без названия'} (${sanitizeUrlForLog(latestInspection.url)}).`
+    ? `\nТекущая открытая вкладка: ${latestInspection.title || 'без названия'} (${formatSafePageLocation(latestInspection.url)}).${
+        startApiHint ? `\nВНИМАНИЕ: ${startApiHint}` : ''
+      }`
     : '';
 
   const messages: OpenAiMessage[] = [
