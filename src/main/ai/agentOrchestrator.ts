@@ -23,8 +23,6 @@ import { computeNextRunAt, parseAutomationCommand } from '../automations/schedul
 import type { NotificationService } from '../notifications/notificationService';
 import type { ChatStreamDelta } from '../../shared/ipc';
 
-const MAX_COORDINATOR_STEPS = 8;
-
 const COORDINATOR_TOOLS: OpenAiToolDefinition[] = [
   {
     type: 'function',
@@ -432,7 +430,7 @@ export class AgentOrchestrator {
 
       const conversation: OpenAiMessage[] = [{ role: 'system', content: systemPrompt }, ...history];
 
-      for (let step = 0; step < MAX_COORDINATOR_STEPS; step++) {
+      for (let step = 0; ; step++) {
         await this.waitIfPaused(controller.signal);
         if (controller.signal.aborted) {
           throw new PlusVibeApiError('ABORTED', 'Операция остановлена пользователем.');
@@ -469,7 +467,7 @@ export class AgentOrchestrator {
             { id: 'plan', title: 'Анализ команды и выбор стратегии', status: 'done' },
             {
               id: 'act',
-              title: `Координация и делегирование (${step + 1}/${MAX_COORDINATOR_STEPS})`,
+              title: `Координация и делегирование (шаг ${step + 1})`,
               status: 'active',
             },
             { id: 'report', title: 'Подготовка ответа пользователю', status: 'pending' },
@@ -779,8 +777,7 @@ export class AgentOrchestrator {
       }
 
       if (!finalAssistantText) {
-        finalAssistantText =
-          'Достигнут лимит шагов за один запуск. Проверьте текущее состояние во вкладке «Браузер» или уточните следующий шаг.';
+        finalAssistantText = 'Готово.';
       }
 
       this.db.updateMessage(assistantMsgId, finalAssistantText, attachments.length > 0 ? attachments : undefined);

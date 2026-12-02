@@ -708,15 +708,38 @@ export class BrowserManager {
     return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
   }
 
-  async captureScreenshot(): Promise<{ dataUrl: string; url: string }> {
+  async captureScreenshot(): Promise<{ dataUrl: string; url: string; unavailableReason?: string }> {
     const tab = this.getActiveTab();
-    const image = await tab.view.webContents.capturePage();
-    const resized = image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image;
-    const jpeg = resized.toJPEG(72);
-    return {
-      dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
-      url: tab.view.webContents.getURL(),
-    };
+    const url = tab.view.webContents.getURL();
+    if (!this.visible || !this.mountedTabId) {
+      return {
+        dataUrl: '',
+        url,
+        unavailableReason: 'Встроенный браузер сейчас скрыт или свёрнут. Используй inspectPage для чтения DOM.',
+      };
+    }
+    try {
+      const image = await tab.view.webContents.capturePage();
+      if (image.isEmpty()) {
+        return {
+          dataUrl: '',
+          url,
+          unavailableReason: 'Поверхность браузера временно недоступна для снимка (используй inspectPage).',
+        };
+      }
+      const resized = image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image;
+      const jpeg = resized.toJPEG(72);
+      return {
+        dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+        url,
+      };
+    } catch (err) {
+      return {
+        dataUrl: '',
+        url,
+        unavailableReason: `Не удалось снять скриншот (${err instanceof Error ? err.message : String(err)}). Используй inspectPage.`,
+      };
+    }
   }
 
   private findPreferredMeshTab(): ManagedTab {

@@ -345,4 +345,54 @@ describe('BrowserSubagent & Coordinator', () => {
     expect(subAttachment?.hostFacts?.visitedDomains).toContain('uchebnik.mos.ru');
     expect(subAttachment?.dataUrl).toBe('data:image/png;base64,ZmFrZQ==');
   });
+
+  it('runs beyond 14 steps without arbitrary limit and handles unavailable screenshot gracefully', async () => {
+    const browser = createMockBrowser(createMockInspection());
+    (browser.captureScreenshot as ReturnType<typeof vi.fn>).mockResolvedValue({
+      dataUrl: '',
+      url: 'https://uchebnik.mos.ru/exam/challenge/10000001',
+      unavailableReason: 'Встроенный браузер сейчас скрыт или свёрнут.',
+    });
+
+    let turn = 0;
+    const client = {
+      chatCompletion: vi.fn(async () => {
+        turn++;
+        if (turn === 1) {
+          return {
+            content: '',
+            toolCalls: [{ id: 's_1', type: 'function' as const, function: { name: 'screenshot', arguments: '{}' } }],
+          };
+        }
+        if (turn <= 17) {
+          return {
+            content: '',
+            toolCalls: [{ id: `s_${turn}`, type: 'function' as const, function: { name: 'inspectPage', arguments: '{}' } }],
+          };
+        }
+        return {
+          content: 'Все 17 шагов выполнены полностью без лимита.',
+          toolCalls: [],
+        };
+      }),
+    } as unknown as PlusVibeClient;
+
+    const res = await runBrowserSubagent({
+      goal: 'Длинный тест без лимита шагов',
+      client,
+      browser,
+      apiKey: 'sk-pv-test',
+      getSettings: () => DEFAULT_SETTINGS,
+      waitIfPaused: async () => {},
+      signal: new AbortController().signal,
+      onProgress: () => {},
+      onEvent: () => {},
+      onPolicyBlocked: () => {},
+      onScreenshot: () => {},
+      onActiveSite: () => {},
+    });
+
+    expect(res.hostFacts.stepsCount).toBe(18);
+    expect(res.outcome).toContain('без лимита');
+  });
 });

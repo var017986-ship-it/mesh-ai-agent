@@ -16,8 +16,6 @@ import {
   type OpenAiToolDefinition,
 } from './plusVibeClient';
 
-const MAX_SUBAGENT_STEPS = 14;
-
 export const BROWSER_SUBAGENT_TOOLS: OpenAiToolDefinition[] = [
   {
     type: 'function',
@@ -311,6 +309,17 @@ async function executeSingleBrowserTool(
     }
     case 'screenshot': {
       const shot = await browser.captureScreenshot();
+      if (!shot.dataUrl) {
+        return {
+          summary: shot.unavailableReason ?? 'Скриншот недоступен при скрытом окне браузера',
+          payload: {
+            ok: false,
+            url: shot.url,
+            captured: false,
+            error: shot.unavailableReason ?? 'Скриншот недоступен — прочитай страницу через inspectPage.',
+          },
+        };
+      }
       return {
         summary: `Скриншот получен (${sanitizeUrlForLog(shot.url)})`,
         payload: { ok: true, url: shot.url, captured: true },
@@ -455,14 +464,14 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
 
   let outcome = '';
 
-  for (let step = 0; step < MAX_SUBAGENT_STEPS; step++) {
+  for (let step = 0; ; step++) {
     await input.waitIfPaused(input.signal);
     if (input.signal.aborted) {
       throw new PlusVibeApiError('ABORTED', 'Операция браузерного субагента остановлена пользователем.');
     }
 
     stepsCount = step + 1;
-    updateProgress(`Анализ страницы и выбор действия (${stepsCount}/${MAX_SUBAGENT_STEPS})`);
+    updateProgress(`Анализ страницы и выбор действия (шаг ${stepsCount})`);
 
     const result = await input.client.chatCompletion({
       baseUrl: settings.api.baseUrl,
@@ -630,8 +639,7 @@ export async function runBrowserSubagent(input: BrowserSubagentInput): Promise<B
   }
 
   if (!outcome) {
-    outcome =
-      'Браузерный субагент достиг лимита шагов за один запуск. Текущее состояние открыто во встроенном браузере.';
+    outcome = 'Браузерный субагент завершил работу.';
   }
 
   return {
