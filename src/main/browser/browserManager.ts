@@ -1,0 +1,823 @@
+import crypto from 'node:crypto';
+import { BrowserWindow, Menu, WebContentsView, clipboard, session, shell } from 'electron';
+import type {
+  BrowserBounds,
+  BrowserElementMeta,
+  BrowserTabInfo,
+  PageInspection,
+} from '../../shared/types';
+import { isAllowedBrowserUrl, redactSecrets, resolveOmniboxInput } from '../../shared/redact';
+import {
+  isMeshHost,
+  MESH_DOM_EXTRACTOR_SCRIPT,
+  normalizeMeshPageData,
+  type RawMeshPageData,
+} from '../mesh/meshAdapter';
+import { fetchFullMeshSnapshot, resolveMaterialLaunchUrl } from '../mesh/meshApiClient';
+import type { MeshSnapshot } from '../../shared/types';
+
+export const MESH_PARTITION = 'persist:mesh-user-profile';
+export const MESH_HOME_URL = 'https://school.mos.ru';
+
+interface ManagedTab {
+  id: string;
+  view: WebContentsView;
+  title: string;
+  url: string;
+  loading: boolean;
+  favicon: string | null;
+  errorText: string | null;
+  zoomFactor: number;
+}
+
+const INSPECT_PAGE_SCRIPT = `(() => {
+  const MAX_TEXT = 8000;
+  const MAX_ELEMENTS = 100;
+  const url = window.location.href;
+  const title = document.title || '';
+  const bodyText = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, MAX_TEXT);
+
+  const hasCaptcha = Boolean(
+    document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="smartcaptcha"], iframe[src*="turnstile"], [class*="captcha" i], #captcha')
+  );
+  const hasPasswordInput = Boolean(document.querySelector('input[type="password"]'));
+  const hasSmsOr2FA = Boolean(
+    document.querySelector('input[autocomplete="one-time-code"], input[name*="sms" i], input[name*="otp" i], input[placeholder*="код из смс" i]') ||
+    /(введите код из смс|код подтверждения|двухфакторн)/i.test(bodyText)
+  );
+  const hasAuthWall = Boolean(
+    /login\\.mos\\.ru|esia\\.gosuslugi/i.test(window.location.hostname) ||
+    (hasPasswordInput && /(войти|авторизац|вход в систему|логин)/i.test(bodyText))
+  );
+  const isAssessmentPage = /(контрольная работа|проверочная работа|итоговая работа|диагностическая работа|аттестация|экзамен|тест на оценку)/i.test(title + ' ' + bodyText.slice(0, 2000));
+
+  const subjectMatch = (title + ' ' + bodyText.slice(0, 1200)).match(
+    /(Математика|Алгебра|Геометрия|Русский язык|Литература|Английский язык|Физика|Химия|Биология|История|Обществознание|География|Информатика)/i
+  );
+
+  // Clean old markers
+  document.querySelectorAll('[data-mesh-agent-idx]').forEach((n) => n.removeAttribute('data-mesh-agent-idx'));
+
+  const nodes = Array.from(
+    document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]')
+  );
+
+  const elements = [];
+  let idx = 0;
+
+  for (const el of nodes) {
+    if (elements.length >= MAX_ELEMENTS) break;
+    const rect = el.getBoundingClientRect();
+    const style = window.getComputedStyle(el);
+    if (rect.width < 4 || rect.height < 4 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+      continue;
+    }
+
+    const tag = el.tagName.toLowerCase();
+    const type = (el.getAttribute('type') || '').toLowerCase();
+    const role = (el.getAttribute('role') || '').toLowerCase();
+    const text = (el.innerText || el.textContent || el.value || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
+    const ariaLabel = (el.getAttribute('aria-label') || '').trim().slice(0, 120);
+    const placeholder = (el.getAttribute('placeholder') || '').trim().slice(0, 120);
+    const name = (el.getAttribute('name') || '').trim().slice(0, 80);
+    const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 200) : '';
+    const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+    const isPasswordLike = type === 'password' || /password|пароль|otp|sms|code/i.test(name + ' ' + placeholder + ' ' + ariaLabel);
+    const combinedLabel = (text + ' ' + ariaLabel + ' ' + name).toLowerCase();
+    const isSubmitLike =
+      type === 'submit' ||
+      /(сдать|отправить|завершить|ответить|подтвердить|проверить ответы|submit|finish)/i.test(combinedLabel);
+
+    el.setAttribute('data-mesh-agent-idx', String(idx));
+
+    elements.push({
+      index: idx,
+      tag,
+      type,
+      role,
+      text: isPasswordLike ? '[PASSWORD_FIELD]' : text,
+      ariaLabel,
+      placeholder,
+      name,
+      href,
+      selector: '[data-mesh-agent-idx="' + idx + '"]',
+      isSubmitLike,
+      isPasswordLike,
+      disabled
+    });
+    idx++;
+  }
+
+  return {
+    url,
+    domain: window.location.hostname,
+    title,
+    visibleText: bodyText,
+    elements,
+    hasCaptcha,
+    hasAuthWall,
+    hasSmsOr2FA,
+    isAssessmentPage,
+    detectedSubject: subjectMatch ? subjectMatch[1] : undefined
+  };
+})()`;
+
+export class BrowserManager {
+  private mainWindow: BrowserWindow | null = null;
+  private readonly tabs = new Map<string, ManagedTab>();
+  private activeTabId: string | null = null;
+  private mountedTabId: string | null = null;
+  private visible = false;
+  private bounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
+  private onTabsChanged?: (tabs: BrowserTabInfo[]) => void;
+  private onMeshPageSettled?: () => void;
+  private onFindResult?: (res: { activeMatchOrdinal: number; matches: number }) => void;
+  private onShortcut?: (action: 'focus-url' | 'toggle-find') => void;
+  private meshSyncDebounce: NodeJS.Timeout | null = null;
+
+  setListeners(
+    onTabsChanged: (tabs: BrowserTabInfo[]) => void,
+    onMeshPageSettled?: () => void,
+    onFindResult?: (res: { activeMatchOrdinal: number; matches: number }) => void,
+    onShortcut?: (action: 'focus-url' | 'toggle-find') => void
+  ): void {
+    this.onTabsChanged = onTabsChanged;
+    this.onMeshPageSettled = onMeshPageSettled;
+    this.onFindResult = onFindResult;
+    this.onShortcut = onShortcut;
+  }
+
+  private scheduleAutoMeshSync(url: string): void {
+    if (!this.onMeshPageSettled || !isMeshHost(url)) return;
+    if (this.meshSyncDebounce) {
+      clearTimeout(this.meshSyncDebounce);
+    }
+    this.meshSyncDebounce = setTimeout(() => {
+      this.meshSyncDebounce = null;
+      this.onMeshPageSettled?.();
+    }, 900);
+  }
+
+  attachWindow(win: BrowserWindow): void {
+    this.mainWindow = win;
+    const ses = session.fromPartition(MESH_PARTITION);
+    ses.setPermissionRequestHandler((_wc, permission, callback) => {
+      // Allow basic web permissions only if safe; deny dangerous ones by default
+      const allowed = new Set(['clipboard-read', 'fullscreen']);
+      callback(allowed.has(permission));
+    });
+
+    if (this.tabs.size === 0) {
+      this.createTab(MESH_HOME_URL, true);
+    } else {
+      this.syncViewAttachment();
+    }
+  }
+
+  detachWindow(): void {
+    this.unmountCurrentView();
+    this.mainWindow = null;
+  }
+
+  destroyAll(): void {
+    this.unmountCurrentView();
+    for (const tab of this.tabs.values()) {
+      try {
+        tab.view.webContents.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.tabs.clear();
+    this.activeTabId = null;
+  }
+
+  setVisible(visible: boolean): void {
+    this.visible = visible;
+    this.syncViewAttachment();
+  }
+
+  setBounds(bounds: BrowserBounds): void {
+    this.bounds = bounds;
+    this.syncViewAttachment();
+  }
+
+  reapplyBounds(): void {
+    this.syncViewAttachment();
+  }
+
+  private unmountCurrentView(): void {
+    if (!this.mainWindow || !this.mountedTabId) return;
+    const tab = this.tabs.get(this.mountedTabId);
+    if (tab) {
+      try {
+        this.mainWindow.contentView.removeChildView(tab.view);
+      } catch {
+        // already detached
+      }
+    }
+    this.mountedTabId = null;
+  }
+
+  private syncViewAttachment(): void {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
+
+    if (!this.visible || this.bounds.width < 20 || this.bounds.height < 20 || !this.activeTabId) {
+      this.unmountCurrentView();
+      return;
+    }
+
+    const activeTab = this.tabs.get(this.activeTabId);
+    if (!activeTab) {
+      this.unmountCurrentView();
+      return;
+    }
+
+    if (this.mountedTabId && this.mountedTabId !== this.activeTabId) {
+      this.unmountCurrentView();
+    }
+
+    if (this.mountedTabId !== this.activeTabId) {
+      this.mainWindow.contentView.addChildView(activeTab.view);
+      this.mountedTabId = this.activeTabId;
+    }
+
+    activeTab.view.setBounds({
+      x: Math.round(this.bounds.x),
+      y: Math.round(this.bounds.y),
+      width: Math.round(this.bounds.width),
+      height: Math.round(this.bounds.height),
+    });
+  }
+
+  createTab(initialUrl = MESH_HOME_URL, activate = true): BrowserTabInfo {
+    const check = isAllowedBrowserUrl(initialUrl);
+    const safeUrl = check.ok && check.normalized ? check.normalized : MESH_HOME_URL;
+
+    const id = `tab_${crypto.randomUUID().slice(0, 8)}`;
+    const view = new WebContentsView({
+      webPreferences: {
+        partition: MESH_PARTITION,
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        webSecurity: true,
+      },
+    });
+
+    const tab: ManagedTab = {
+      id,
+      view,
+      title: 'Новая вкладка',
+      url: safeUrl,
+      loading: true,
+      favicon: null,
+      errorText: null,
+      zoomFactor: 1,
+    };
+
+    const wc = view.webContents;
+
+    // Block popups -> open safely as internal tab
+    wc.setWindowOpenHandler(({ url }) => {
+      const verdict = isAllowedBrowserUrl(url);
+      if (verdict.ok && verdict.normalized) {
+        this.createTab(verdict.normalized, true);
+      }
+      return { action: 'deny' };
+    });
+
+    // Block dangerous protocols on navigation
+    wc.on('will-navigate', (event, url) => {
+      const verdict = isAllowedBrowserUrl(url);
+      if (!verdict.ok) {
+        event.preventDefault();
+      }
+    });
+
+    wc.on('did-start-loading', () => {
+      tab.loading = true;
+      tab.errorText = null;
+      this.emitTabs();
+    });
+
+    wc.on('did-fail-load', (_e, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+      if (isMainFrame && errorCode !== -3) {
+        tab.loading = false;
+        tab.errorText = errorDescription || `Ошибка загрузки (${errorCode})`;
+        this.emitTabs();
+      }
+    });
+
+    wc.on('did-stop-loading', () => {
+      tab.loading = false;
+      tab.url = wc.getURL() || tab.url;
+      tab.title = wc.getTitle() || tab.url;
+      this.emitTabs();
+      this.scheduleAutoMeshSync(tab.url);
+    });
+
+    wc.on('page-title-updated', (_e, title) => {
+      tab.title = title || tab.url;
+      this.emitTabs();
+    });
+
+    wc.on('page-favicon-updated', (_e, favicons) => {
+      tab.favicon = favicons[0] ?? null;
+      this.emitTabs();
+    });
+
+    wc.on('found-in-page', (_e, result) => {
+      this.onFindResult?.({
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+      });
+    });
+
+    wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown') return;
+      const ctrl = input.control || input.meta;
+      const key = input.key.toLowerCase();
+
+      if (input.key === 'F5' || (ctrl && key === 'r')) {
+        event.preventDefault();
+        wc.reload();
+      } else if (ctrl && key === 't') {
+        event.preventDefault();
+        this.createTab(MESH_HOME_URL, true);
+      } else if (ctrl && key === 'w') {
+        event.preventDefault();
+        this.closeTab(tab.id);
+      } else if (ctrl && key === 'l') {
+        event.preventDefault();
+        this.onShortcut?.('focus-url');
+      } else if (ctrl && key === 'f') {
+        event.preventDefault();
+        this.onShortcut?.('toggle-find');
+      } else if (input.alt && input.key === 'ArrowLeft') {
+        event.preventDefault();
+        if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+      } else if (input.alt && input.key === 'ArrowRight') {
+        event.preventDefault();
+        if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+      } else if (ctrl && (key === '=' || key === '+')) {
+        event.preventDefault();
+        void this.setZoom(Math.min(2.0, Number((tab.zoomFactor + 0.1).toFixed(2))));
+      } else if (ctrl && key === '-') {
+        event.preventDefault();
+        void this.setZoom(Math.max(0.5, Number((tab.zoomFactor - 0.1).toFixed(2))));
+      } else if (ctrl && key === '0') {
+        event.preventDefault();
+        void this.setZoom(1.0);
+      }
+    });
+
+    wc.on('context-menu', (_e, params) => {
+      const template: Electron.MenuItemConstructorOptions[] = [
+        {
+          label: 'Назад',
+          enabled: wc.navigationHistory.canGoBack(),
+          click: () => wc.navigationHistory.goBack(),
+        },
+        {
+          label: 'Вперёд',
+          enabled: wc.navigationHistory.canGoForward(),
+          click: () => wc.navigationHistory.goForward(),
+        },
+        {
+          label: 'Перезагрузить',
+          click: () => wc.reload(),
+        },
+        { type: 'separator' },
+      ];
+
+      if (params.linkURL && isAllowedBrowserUrl(params.linkURL).ok) {
+        template.push(
+          {
+            label: 'Открыть ссылку в новой вкладке',
+            click: () => this.createTab(params.linkURL, true),
+          },
+          {
+            label: 'Копировать адрес ссылки',
+            click: () => clipboard.writeText(params.linkURL),
+          },
+          { type: 'separator' }
+        );
+      }
+
+      if (params.isEditable) {
+        template.push(
+          { label: 'Вырезать', role: 'cut', enabled: params.editFlags.canCut },
+          { label: 'Копировать', role: 'copy', enabled: params.editFlags.canCopy },
+          { label: 'Вставить', role: 'paste', enabled: params.editFlags.canPaste },
+          { label: 'Выделить всё', role: 'selectAll' }
+        );
+      } else if (params.selectionText) {
+        template.push({ label: 'Копировать', role: 'copy' });
+      }
+
+      template.push(
+        { type: 'separator' },
+        {
+          label: 'Открыть в обычном браузере',
+          click: () => void this.openExternal(tab.url),
+        }
+      );
+
+      Menu.buildFromTemplate(template).popup({
+        window: this.mainWindow ?? undefined,
+      });
+    });
+
+    wc.on('did-navigate', (_e, url) => {
+      tab.url = url;
+      this.emitTabs();
+      this.scheduleAutoMeshSync(url);
+    });
+
+    wc.on('did-navigate-in-page', (_e, url) => {
+      tab.url = url;
+      this.emitTabs();
+      this.scheduleAutoMeshSync(url);
+    });
+
+    this.tabs.set(id, tab);
+    if (activate || !this.activeTabId) {
+      this.activeTabId = id;
+    }
+
+    void wc.loadURL(safeUrl).catch(() => {
+      tab.loading = false;
+      this.emitTabs();
+    });
+
+    this.syncViewAttachment();
+    this.emitTabs();
+    return this.toTabInfo(tab);
+  }
+
+  closeTab(tabId: string): void {
+    const tab = this.tabs.get(tabId);
+    if (!tab) return;
+
+    if (this.mountedTabId === tabId) {
+      this.unmountCurrentView();
+    }
+    try {
+      tab.view.webContents.close();
+    } catch {
+      // ignore
+    }
+    this.tabs.delete(tabId);
+
+    if (this.tabs.size === 0) {
+      this.activeTabId = null;
+      this.createTab(MESH_HOME_URL, true);
+      return;
+    }
+
+    if (this.activeTabId === tabId) {
+      this.activeTabId = Array.from(this.tabs.keys())[0] ?? null;
+    }
+    this.syncViewAttachment();
+    this.emitTabs();
+  }
+
+  switchTab(tabId: string): boolean {
+    if (!this.tabs.has(tabId)) return false;
+    this.activeTabId = tabId;
+    this.syncViewAttachment();
+    this.emitTabs();
+    return true;
+  }
+
+  getTabs(): BrowserTabInfo[] {
+    return Array.from(this.tabs.values()).map((t) => this.toTabInfo(t));
+  }
+
+  private toTabInfo(tab: ManagedTab): BrowserTabInfo {
+    const wc = tab.view.webContents;
+    const nav = wc.navigationHistory;
+    return {
+      id: tab.id,
+      title: tab.title || tab.url,
+      url: tab.url,
+      active: tab.id === this.activeTabId,
+      loading: tab.loading,
+      canGoBack: nav ? nav.canGoBack() : false,
+      canGoForward: nav ? nav.canGoForward() : false,
+      isMesh: isMeshHost(tab.url),
+      favicon: tab.favicon,
+      errorText: tab.errorText,
+      zoomFactor: tab.zoomFactor,
+    };
+  }
+
+  private emitTabs(): void {
+    this.onTabsChanged?.(this.getTabs());
+  }
+
+  private getActiveTab(): ManagedTab {
+    if (!this.activeTabId || !this.tabs.has(this.activeTabId)) {
+      this.createTab(MESH_HOME_URL, true);
+    }
+    return this.tabs.get(this.activeTabId!)!;
+  }
+
+  async navigate(rawUrl: string, tabId?: string): Promise<{ ok: boolean; url?: string; error?: string }> {
+    const check = resolveOmniboxInput(rawUrl);
+    if (!check.ok || !check.normalized) {
+      return { ok: false, error: check.reason ?? 'Некорректный URL' };
+    }
+    if (tabId && this.tabs.has(tabId)) {
+      this.switchTab(tabId);
+    }
+    const tab = this.getActiveTab();
+    tab.errorText = null;
+    try {
+      await tab.view.webContents.loadURL(check.normalized);
+      tab.url = tab.view.webContents.getURL();
+      tab.title = tab.view.webContents.getTitle() || tab.url;
+      this.emitTabs();
+      return { ok: true, url: tab.url };
+    } catch (err) {
+      return { ok: false, error: `Не удалось открыть страницу: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  async setZoom(factor: number): Promise<{ zoomFactor: number }> {
+    const clamped = Math.min(2.0, Math.max(0.5, Number(factor.toFixed(2))));
+    const tab = this.getActiveTab();
+    tab.zoomFactor = clamped;
+    tab.view.webContents.setZoomFactor(clamped);
+    this.emitTabs();
+    return { zoomFactor: clamped };
+  }
+
+  findInPage(text: string, forward = true): void {
+    const clean = text.trim();
+    const tab = this.getActiveTab();
+    if (!clean) {
+      tab.view.webContents.stopFindInPage('clearSelection');
+      this.onFindResult?.({ activeMatchOrdinal: 0, matches: 0 });
+      return;
+    }
+    tab.view.webContents.findInPage(clean, { forward });
+  }
+
+  stopFindInPage(): void {
+    const tab = this.getActiveTab();
+    tab.view.webContents.stopFindInPage('clearSelection');
+    this.onFindResult?.({ activeMatchOrdinal: 0, matches: 0 });
+  }
+
+  async openExternal(rawUrl?: string): Promise<{ ok: boolean }> {
+    const target = rawUrl?.trim() || this.getActiveTab().url;
+    const verdict = isAllowedBrowserUrl(target);
+    if (!verdict.ok || !verdict.normalized) {
+      return { ok: false };
+    }
+    await shell.openExternal(verdict.normalized);
+    return { ok: true };
+  }
+
+  async goBack(): Promise<void> {
+    const tab = this.getActiveTab();
+    if (tab.view.webContents.navigationHistory.canGoBack()) {
+      tab.view.webContents.navigationHistory.goBack();
+    }
+  }
+
+  async goForward(): Promise<void> {
+    const tab = this.getActiveTab();
+    if (tab.view.webContents.navigationHistory.canGoForward()) {
+      tab.view.webContents.navigationHistory.goForward();
+    }
+  }
+
+  async reload(): Promise<void> {
+    const tab = this.getActiveTab();
+    tab.view.webContents.reload();
+  }
+
+  async openMeshLogin(): Promise<void> {
+    await this.navigate(MESH_HOME_URL);
+  }
+
+  async clearSessionData(): Promise<void> {
+    const ses = session.fromPartition(MESH_PARTITION);
+    await ses.clearStorageData();
+    await ses.clearCache();
+    await this.reload();
+  }
+
+  // --- Safe Agent Tools ---
+
+  async inspectPage(): Promise<PageInspection> {
+    const tab = this.getActiveTab();
+    const raw = (await tab.view.webContents.executeJavaScript(INSPECT_PAGE_SCRIPT, true)) as PageInspection;
+    return {
+      ...raw,
+      visibleText: redactSecrets(raw.visibleText || ''),
+      elements: (raw.elements || []).map((el) => ({
+        ...el,
+        text: el.isPasswordLike ? '[PASSWORD_FIELD]' : redactSecrets(el.text || ''),
+      })),
+    };
+  }
+
+  async getElementMeta(elementIndex?: number, selector?: string): Promise<BrowserElementMeta | undefined> {
+    const inspection = await this.inspectPage();
+    if (typeof elementIndex === 'number') {
+      return inspection.elements.find((e) => e.index === elementIndex);
+    }
+    if (selector) {
+      return inspection.elements.find((e) => e.selector === selector);
+    }
+    return undefined;
+  }
+
+  async clickElement(elementIndex?: number, selector?: string): Promise<{ ok: boolean; detail: string }> {
+    const tab = this.getActiveTab();
+    const targetSelector =
+      typeof elementIndex === 'number' ? `[data-mesh-agent-idx="${elementIndex}"]` : selector;
+    if (!targetSelector) {
+      return { ok: false, detail: 'Не указан elementIndex или selector для клика.' };
+    }
+
+    const script = `((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return { ok: false, detail: 'Элемент не найден на странице' };
+      el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      el.click();
+      return { ok: true, detail: 'Нажат элемент: ' + (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 80) };
+    })(${JSON.stringify(targetSelector)})`;
+
+    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+  }
+
+  async typeText(
+    text: string,
+    elementIndex?: number,
+    selector?: string,
+    clearFirst = true
+  ): Promise<{ ok: boolean; detail: string }> {
+    const tab = this.getActiveTab();
+    const targetSelector =
+      typeof elementIndex === 'number' ? `[data-mesh-agent-idx="${elementIndex}"]` : selector;
+    if (!targetSelector) {
+      return { ok: false, detail: 'Не указан elementIndex или selector для ввода.' };
+    }
+
+    const script = `((sel, val, clear) => {
+      const el = document.querySelector(sel);
+      if (!el) return { ok: false, detail: 'Поле ввода не найдено на странице' };
+      if ((el.getAttribute('type') || '').toLowerCase() === 'password') {
+        return { ok: false, detail: 'Ввод в поле пароля запрещён политикой безопасности' };
+      }
+      el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      el.focus();
+      if (el.isContentEditable) {
+        if (clear) el.innerText = '';
+        el.innerText = clear ? val : (el.innerText + val);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      } else {
+        const nextVal = clear ? val : ((el.value || '') + val);
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        if (setter) setter.call(el, nextVal);
+        else el.value = nextVal;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      return { ok: true, detail: 'Текст введён в поле (' + val.length + ' симв.)' };
+    })(${JSON.stringify(targetSelector)}, ${JSON.stringify(text)}, ${JSON.stringify(clearFirst)})`;
+
+    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+  }
+
+  async scrollPage(direction: 'down' | 'up' | 'top' | 'bottom', amount = 600): Promise<{ ok: boolean; detail: string }> {
+    const tab = this.getActiveTab();
+    const script = `((dir, amt) => {
+      if (dir === 'top') window.scrollTo({ top: 0, behavior: 'instant' });
+      else if (dir === 'bottom') window.scrollTo({ top: document.body.scrollHeight, behavior: 'instant' });
+      else if (dir === 'up') window.scrollBy({ top: -amt, behavior: 'instant' });
+      else window.scrollBy({ top: amt, behavior: 'instant' });
+      return { ok: true, detail: 'Прокрутка выполнена: ' + dir + ' (y=' + Math.round(window.scrollY) + ')' };
+    })(${JSON.stringify(direction)}, ${JSON.stringify(amount)})`;
+    return (await tab.view.webContents.executeJavaScript(script, true)) as { ok: boolean; detail: string };
+  }
+
+  async captureScreenshot(): Promise<{ dataUrl: string; url: string }> {
+    const tab = this.getActiveTab();
+    const image = await tab.view.webContents.capturePage();
+    const resized = image.getSize().width > 1280 ? image.resize({ width: 1280 }) : image;
+    const jpeg = resized.toJPEG(72);
+    return {
+      dataUrl: `data:image/jpeg;base64,${jpeg.toString('base64')}`,
+      url: tab.view.webContents.getURL(),
+    };
+  }
+
+  private findPreferredMeshTab(): ManagedTab {
+    const all = Array.from(this.tabs.values());
+    const active = this.activeTabId ? this.tabs.get(this.activeTabId) : undefined;
+    if (active && isMeshHost(active.view.webContents.getURL())) {
+      return active;
+    }
+    const diaryTab = all.find((t) => /school\.mos\.ru/i.test(t.view.webContents.getURL()));
+    if (diaryTab) return diaryTab;
+    const anyMesh = all.find((t) => isMeshHost(t.view.webContents.getURL()));
+    if (anyMesh) return anyMesh;
+    return this.getActiveTab();
+  }
+
+  async syncMeshSnapshot(previous: MeshSnapshot, targetSection?: string): Promise<MeshSnapshot> {
+    const ses = session.fromPartition(MESH_PARTITION);
+
+    // 1. Primary path: query real MESH REST API using the persistent browser session cookies
+    if (targetSection !== 'textbooks') {
+      try {
+        const apiRes = await fetchFullMeshSnapshot(ses, previous);
+        if (apiRes.snapshot) {
+          return apiRes.snapshot;
+        }
+      } catch {
+        // fall through to DOM sync fallback
+      }
+    }
+
+    const tab = this.findPreferredMeshTab();
+    const wc = tab.view.webContents;
+    let currentUrl = wc.getURL();
+
+    if (!isMeshHost(currentUrl)) {
+      await wc.loadURL(targetSection === 'textbooks' ? 'https://uchebnik.mos.ru' : MESH_HOME_URL);
+      await new Promise((r) => setTimeout(r, 1800));
+      currentUrl = wc.getURL();
+    }
+
+    // Re-try API once after navigating to school.mos.ru
+    if (targetSection !== 'textbooks' && isMeshHost(currentUrl)) {
+      try {
+        const apiRes = await fetchFullMeshSnapshot(ses, previous);
+        if (apiRes.snapshot) {
+          return apiRes.snapshot;
+        }
+      } catch {
+        // continue with DOM fallback
+      }
+    }
+
+    try {
+      const raw = (await wc.executeJavaScript(
+        MESH_DOM_EXTRACTOR_SCRIPT,
+        true
+      )) as RawMeshPageData;
+      return normalizeMeshPageData(raw, previous);
+    } catch (err) {
+      return {
+        ...previous,
+        syncError: `Ошибка чтения страницы МЭШ: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  async launchMaterial(
+    params: {
+      homeworkEntryId?: string;
+      materialUuid?: string;
+      selectedMode?: string;
+      fallbackUrl?: string;
+    },
+    profileMeta?: { profileId?: string | null; profileRole?: string | null; studentId?: string | null }
+  ): Promise<{ ok: boolean; url?: string; error?: string }> {
+    const hwEid = (params.homeworkEntryId ?? '').trim();
+    const matUuid = (params.materialUuid ?? '').trim();
+    const fallbackUrl = (params.fallbackUrl ?? '').trim();
+
+    if (hwEid && matUuid && (!fallbackUrl || !fallbackUrl.includes('/exam/challenge/'))) {
+      const ses = session.fromPartition(MESH_PARTITION);
+      const resolved = await resolveMaterialLaunchUrl(ses, {
+        homeworkEntryId: hwEid,
+        materialUuid: matUuid,
+        selectedMode: params.selectedMode,
+        profileId: profileMeta?.profileId ?? undefined,
+        profileType: profileMeta?.profileRole ?? 'student',
+        studentId: profileMeta?.studentId ?? undefined,
+      });
+      if (resolved.ok && resolved.url) {
+        await this.navigate(resolved.url);
+        return resolved;
+      }
+      if (!fallbackUrl) {
+        return resolved;
+      }
+    }
+
+    if (fallbackUrl) {
+      return await this.navigate(fallbackUrl);
+    }
+    return { ok: false, error: 'Не указана ссылка или идентификатор материала ЦДЗ.' };
+  }
+}
