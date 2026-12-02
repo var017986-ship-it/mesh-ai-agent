@@ -142,7 +142,7 @@ export function isBlockedRawApiUrl(url: string): boolean {
   if (!lower) return false;
   if (lower.includes('/api/launcher/')) return false;
   return (
-    /\/cms\/(materials|api|v\d|player|test)/i.test(lower) ||
+    /\/cms\//i.test(lower) ||
     /\/api\/(ej|family|mes)\//i.test(lower) ||
     /\.json(\?|$)/i.test(lower)
   );
@@ -728,9 +728,21 @@ async function readMeshSessionAuth(ses: Session): Promise<MeshCookieAuth> {
     return dom === 'mos.ru' || dom.endsWith('.mos.ru');
   });
 
-  const aupdToken = mosCookies.find((c) => c.name === 'aupd_token')?.value?.trim() ?? '';
-  const authToken = mosCookies.find((c) => c.name === 'auth_token')?.value?.trim() ?? '';
-  const roleCookie = mosCookies.find((c) => c.name === 'aupd_current_role')?.value?.trim() || '2:1';
+  const pickMosCookie = (name: string): string => {
+    const matches = mosCookies.filter((c) => c.name === name && c.value?.trim());
+    if (matches.length === 0) return '';
+    matches.sort((a, b) => {
+      const da = (a.domain ?? '').replace(/^\./, '').toLowerCase();
+      const db = (b.domain ?? '').replace(/^\./, '').toLowerCase();
+      const score = (d: string) => (d === 'school.mos.ru' ? 0 : d === 'mos.ru' ? 1 : 2);
+      return score(da) - score(db);
+    });
+    return matches[0].value.trim();
+  };
+
+  const aupdToken = pickMosCookie('aupd_token');
+  const authToken = pickMosCookie('auth_token');
+  const roleCookie = pickMosCookie('aupd_current_role') || '2:1';
   const roleId = roleCookie.includes(':') ? roleCookie.split(':')[1]?.trim() || '1' : '1';
 
   return {

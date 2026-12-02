@@ -942,7 +942,7 @@ export class BrowserManager {
     const hwEid = (params.homeworkEntryId ?? '').trim();
     const matUuid = (params.materialUuid ?? '').trim();
     const rawFallback = (params.fallbackUrl ?? '').trim();
-    const fallbackUrl = /\/cms\/(materials|api|v\d)/i.test(rawFallback)
+    const fallbackUrl = /\/cms\//i.test(rawFallback)
       ? `${MESH_HOME_URL}/diary/homeworks`
       : rawFallback;
 
@@ -956,31 +956,47 @@ export class BrowserManager {
         profileType: profileMeta?.profileRole ?? 'student',
         studentId: profileMeta?.studentId ?? undefined,
       });
-      if (resolved.ok && resolved.url) {
+      if (resolved.ok && resolved.url && !/\/cms\//i.test(resolved.url)) {
         const tab = this.getActiveTab();
         tab.errorText = null;
         try {
           await tab.view.webContents.loadURL(resolved.url, { httpReferrer: `${MESH_HOME_URL}/` });
-          await new Promise((r) => setTimeout(r, 1200));
-          tab.url = tab.view.webContents.getURL();
-          tab.title = tab.view.webContents.getTitle() || tab.url;
-          this.emitTabs();
-
-          const bodyCheck = (await tab.view.webContents
-            .executeJavaScript(`(document.body?.innerText || '').trim().slice(0, 300)`, true)
-            .catch(() => '')) as string;
-          if (/^unauthorized$/i.test(bodyCheck) || /authentication_error|"status"\s*:\s*401|ссылка.*недействит/i.test(bodyCheck)) {
+        } catch (err) {
+          // Electron rejects loadURL with ERR_ABORTED (-3) when an SSO/launcher 302 redirect fires mid-load
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/ERR_ABORTED|-3\b/i.test(msg)) {
             await this.navigate(`${MESH_HOME_URL}/diary/homeworks`);
-            return {
-              ok: false,
-              error: 'Прямая ссылка запуска ЦДЗ вернула 401/unauthorized. Открыт раздел «Задания» в дневнике МЭШ — откройте ЦДЗ оттуда.',
-            };
+            return { ok: false, error: `Ошибка открытия ссылки запуска ЦДЗ: ${msg}` };
           }
-          return { ok: true, url: tab.url };
-        } catch {
-          await this.navigate(resolved.url);
-          return resolved;
         }
+
+        const waitStart = Date.now();
+        while (tab.view.webContents.isLoading() && Date.now() - waitStart < 2500) {
+          await new Promise((r) => setTimeout(r, 150));
+        }
+        await new Promise((r) => setTimeout(r, 700));
+
+        tab.url = tab.view.webContents.getURL();
+        tab.title = tab.view.webContents.getTitle() || tab.url;
+        this.emitTabs();
+
+        const bodyCheck = (await tab.view.webContents
+          .executeJavaScript(`(document.body?.innerText || '').trim().slice(0, 350)`, true)
+          .catch(() => '')) as string;
+        const landedOnError =
+          /\/cms\//i.test(tab.url) ||
+          /^unauthorized$/i.test(bodyCheck) ||
+          /authentication_error|"status"\s*:\s*401|ссылка.*недействит/i.test(bodyCheck);
+
+        if (landedOnError) {
+          await this.navigate(`${MESH_HOME_URL}/diary/homeworks`);
+          return {
+            ok: false,
+            error:
+              'Прямая ссылка запуска ЦДЗ вернула 401/unauthorized или /cms/. Открыт раздел «Задания» в дневнике МЭШ — нажмите «Перейти» на карточке задания.',
+          };
+        }
+        return { ok: true, url: tab.url };
       }
       if (!fallbackUrl) {
         return resolved;

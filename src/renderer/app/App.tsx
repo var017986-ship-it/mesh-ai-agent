@@ -273,7 +273,7 @@ export const App: React.FC = () => {
 
   const handleLaunchTask = async (task: MeshTaskItem) => {
     setActiveView('browser');
-    const safeFallback = /\/cms\/(materials|api|v\d)/i.test(task.sourceUrl)
+    const safeFallback = /\/cms\//i.test(task.sourceUrl)
       ? 'https://school.mos.ru/diary/homeworks'
       : task.sourceUrl;
     if (task.homeworkEntryId && task.materialUuid) {

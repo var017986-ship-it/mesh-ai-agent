@@ -522,7 +522,7 @@ export class AgentOrchestrator {
             if (scope === 'all' || scope === 'tasks') {
               payload.tasks = snapshot.tasks.slice(0, 60).map((t) => ({
                 ...t,
-                sourceUrl: /\/cms\/(materials|api|v\d)/i.test(t.sourceUrl)
+                sourceUrl: /\/cms\//i.test(t.sourceUrl)
                   ? 'https://school.mos.ru/diary/homeworks'
                   : t.sourceUrl,
                 canDirectLaunch: Boolean(t.homeworkEntryId && t.materialUuid),
@@ -563,7 +563,7 @@ export class AgentOrchestrator {
 
             const snapshot = this.db.getMeshSnapshot();
             let matchedTask = launchTaskId ? snapshot.tasks.find((t) => t.id === launchTaskId) : undefined;
-            if (!matchedTask && startUrl && /\/cms\/(materials|api|v\d)/i.test(startUrl)) {
+            if (!matchedTask && startUrl && /\/cms\//i.test(startUrl)) {
               matchedTask = snapshot.tasks.find(
                 (t) =>
                   t.sourceUrl === startUrl ||
@@ -597,7 +597,7 @@ export class AgentOrchestrator {
               }
             }
 
-            if (startUrl && /\/cms\/(materials|api|v\d)/i.test(startUrl)) {
+            if (startUrl && /\/cms\//i.test(startUrl)) {
               startUrl = 'https://school.mos.ru/diary/homeworks';
             }
 
