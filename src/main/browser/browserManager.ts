@@ -250,7 +250,11 @@ export class BrowserManager {
     });
   }
 
-  createTab(initialUrl = MESH_HOME_URL, activate = true): BrowserTabInfo {
+  createTab(
+    initialUrl = MESH_HOME_URL,
+    activate = true,
+    loadOptions?: Electron.LoadURLOptions
+  ): BrowserTabInfo {
     const check = isAllowedBrowserUrl(initialUrl);
     const safeUrl = check.ok && check.normalized ? check.normalized : MESH_HOME_URL;
 
@@ -278,8 +282,10 @@ export class BrowserManager {
 
     const wc = view.webContents;
 
-    // Open target="_blank" and async window.open('', '_blank') popups cleanly inside embedded tabs
-    wc.setWindowOpenHandler(({ url }) => {
+    // Open target="_blank" and async window.open('', '_blank') popups cleanly inside embedded tabs,
+    // preserving referrer and POST form data when present (e.g. LRS / SSO launch buttons on school.mos.ru)
+    wc.setWindowOpenHandler((details) => {
+      const { url, referrer, postBody } = details;
       if (!url || url === 'about:blank') {
         return {
           action: 'allow',
@@ -293,7 +299,19 @@ export class BrowserManager {
       }
       const verdict = isAllowedBrowserUrl(url);
       if (verdict.ok && verdict.normalized) {
-        this.createTab(verdict.normalized, true);
+        const opts: Electron.LoadURLOptions = {};
+        if (referrer?.url) {
+          opts.httpReferrer = referrer.url;
+        } else if (tab.url) {
+          opts.httpReferrer = tab.url;
+        }
+        if (postBody?.data && postBody.data.length > 0) {
+          opts.postData = postBody.data as Electron.LoadURLOptions['postData'];
+          if (postBody.contentType) {
+            opts.extraHeaders = `Content-Type: ${postBody.contentType}`;
+          }
+        }
+        this.createTab(verdict.normalized, true, opts);
       }
       return { action: 'deny' };
     });
@@ -305,7 +323,7 @@ export class BrowserManager {
         const verdict = isAllowedBrowserUrl(rawUrl);
         handedOff = true;
         if (verdict.ok && verdict.normalized) {
-          this.createTab(verdict.normalized, true);
+          this.createTab(verdict.normalized, true, tab.url ? { httpReferrer: tab.url } : undefined);
         }
         try {
           if (!childWin.isDestroyed()) childWin.close();
@@ -488,7 +506,7 @@ export class BrowserManager {
       this.activeTabId = id;
     }
 
-    void wc.loadURL(safeUrl).catch(() => {
+    void wc.loadURL(safeUrl, loadOptions).catch(() => {
       tab.loading = false;
       this.emitTabs();
     });

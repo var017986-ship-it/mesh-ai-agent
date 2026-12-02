@@ -593,6 +593,12 @@ export class AgentOrchestrator {
               if (launchRes.ok) {
                 await new Promise((r) => setTimeout(r, 1200));
               } else {
+                this.recordEvent(
+                  runId,
+                  'error',
+                  launchRes.error ?? 'Прямой запуск ЦДЗ через API не удался',
+                  { tool: 'launchMaterial' }
+                );
                 goal = `${goal}\nПримечание хоста: прямой запуск ЦДЗ через API не прошёл (${launchRes.error ?? 'ошибка'}), открыта страница дневника Задания (https://school.mos.ru/diary/homeworks). Найди задание «${matchedTask.title}» (${matchedTask.subject}, ${matchedTask.dueDate}), нажми кнопку прохождения/запуска и реши тест.`;
               }
             }

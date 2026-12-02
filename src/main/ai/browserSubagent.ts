@@ -215,7 +215,7 @@ function detectApiErrorHint(inspection: PageInspection): string | undefined {
     /\/cms\//i.test(inspection.url) ||
     (/\/launcher\/authenticate/i.test(inspection.url) && inspection.elements.length === 0 && /unauthor|401|ошибк|недействит/i.test(txt));
   if (!isApiErr) return undefined;
-  return 'Страница вернула ошибку авторизации/запуска (401/unauthorized или /cms/). Не оставайся и не перезагружай этот URL — сразу перейди на https://school.mos.ru/diary/homeworks и открой нужное задание через кнопку «Перейти» / «Выполнить» / «Пройти» в дневнике.';
+  return 'Страница вернула 401 Not authorized (/cms/ или ошибка авторизации uchebnik.mos.ru). Сначала попробуй один раз открыть https://uchebnik.mos.ru (чтобы прошла SSO-авторизация Библиотеки МЭШ; если там форма входа — остановись и попроси пользователя войти). Если на uchebnik.mos.ru вход уже выполнен, а кнопка «Перейти» из дневника всё равно открывает /cms/ с 401 — прекрати повторы и честно сообщи пользователю, что этот материал (например «В разработке») закрыт ошибкой 401 со стороны самого МЭШ.';
 }
 
 function formatSafePageLocation(rawUrl: string): string {
